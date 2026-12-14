@@ -1,0 +1,83 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Tests / type / lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.cache/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Secrets / credentials (never commit)
+*.pem
+*.key
+credentials.json
+secrets.json
+.codex/
+
+# Local agent / session scratch
+.nav_robot_codex_instructions.md
+**/mcp-oauth-locks/
+
+# Runtime outputs
+runs/
+maps/
+.nav_stack/
+vlnce_dumps/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Generated / local media dumps (if placed under repo)
+artifacts/
+*.jpg
+*.jpeg
+*.png
+#*.gif
+*.webp
+!docs/**/*.png
+!docs/**/*.jpg
+!assets/*.png
+
+# Navmesh / heavy sim assets if copied into repo
+*.navmesh
+*.glb
+*.ply
+*.obj
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt
+*.npz
+*.h5
+
+# Jupyter
+.ipynb_checkpoints/
+
+#experiments
+experiments/

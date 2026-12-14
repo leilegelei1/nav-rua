@@ -1,0 +1,36 @@
+[project]
+name = "nav-robot-agent"
+version = "0.1.0"
+description = "Robot navigation agent harness: Codex runtime, MCP, and vision-language models"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "rich>=13.0.0",
+    "pillow>=10",
+    "pydantic>=2,<3",
+    "httpx>=0.28,<1",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.29,<1",
+    "openai-codex==0.147.0",
+    "mcp>=1.2.0,<2",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "scikit-image>=0.22",
+]
+
+[project.scripts]
+nav-robot-agent = "nav_robot_agent.cli:main"
+
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = [".", "mcps"]
+include = ["nav_robot_agent*", "mcp_vlnce*", "vlnce*", "tools*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"nav_robot_agent.ui.agent_lab" = ["static/*"]
+"nav_robot_agent.agents.codex" = ["skills/*/SKILL.md"]

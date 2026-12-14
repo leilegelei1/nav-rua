@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>nav agent lab</title>
+  <link rel="stylesheet" href="/static/style.css?v=objnav2" />
+</head>
+<body>
+  <header>
+    <h1>nav agent lab</h1>
+    <p id="meta">connecting…</p>
+  </header>
+
+  <main>
+    <div class="workspace">
+      <section class="row episode">
+        <label for="episode-id">episode_id</label>
+        <input id="episode-id" type="text" placeholder="e.g. 123" />
+        <button id="btn-confirm" type="button">确认布置</button>
+        <span id="episode-status" class="muted"></span>
+      </section>
+
+      <section class="opennav-panel" id="opennav-panel">
+        <div class="opennav-head">
+          <h2>OpenNav-100</h2>
+          <span id="opennav-status" class="muted">idle</span>
+        </div>
+        <p class="muted opennav-desc">
+          顺序评测 OpenNav 的 100 条 R2R-CE；每条开始前清空 maps；默认 10 min / 条。
+        </p>
+        <div class="opennav-controls">
+          <label class="timeout-label" for="opennav-timeout">
+            timeout (s)
+            <input id="opennav-timeout" type="number" min="30" max="3600" step="30" value="600" />
+          </label>
+          <button id="btn-opennav-start" type="button">Start 100</button>
+          <button id="btn-opennav-next" type="button" disabled>Next</button>
+          <button id="btn-opennav-restart" type="button">Restart</button>
+          <button id="btn-opennav-stop" type="button" disabled>Stop</button>
+        </div>
+        <p id="opennav-hint" class="muted">点 Start 100 开始评测</p>
+        <div id="opennav-stats" class="opennav-stats muted">尚未开始</div>
+        <div id="opennav-recent" class="opennav-recent"></div>
+      </section>
+
+      <section class="opennav-panel" id="objectnav-panel">
+        <div class="opennav-head">
+          <h2>objnav-100找物</h2>
+          <span id="objectnav-status" class="muted">idle</span>
+        </div>
+        <p class="muted opennav-desc" id="objectnav-desc">
+          顺序评测 data/objectnav_mp3d_val_100.json 的 100 条同楼层找物。默认每条开始前删除地图，按无图找物搜索。也可以选择不删除地图，按记忆找物搜索。默认 15 min / 条。
+        </p>
+        <div class="opennav-controls">
+          <label class="timeout-label" for="objectnav-timeout">
+            timeout (s)
+            <input id="objectnav-timeout" type="number" min="30" max="3600" step="30" value="900" />
+          </label>
+          <button id="btn-objectnav-start" type="button">Start 100</button>
+          <button id="btn-objectnav-next" type="button" disabled>Next</button>
+          <button id="btn-objectnav-restart" type="button">Restart</button>
+          <button id="btn-objectnav-stop" type="button" disabled>Stop</button>
+        </div>
+        <p id="objectnav-hint" class="muted">点 Start 100 选择地图模式后开始找物评测</p>
+        <div id="objectnav-stats" class="opennav-stats muted">尚未开始</div>
+        <div id="objectnav-recent" class="opennav-recent"></div>
+      </section>
+
+      <section class="composer">
+        <textarea id="instruction" rows="4" placeholder="输入要给 agent 的语言指令…"></textarea>
+        <div class="actions">
+          <button id="btn-past" type="button">Past VLN</button>
+          <button id="btn-go" type="button">Go</button>
+        </div>
+        <p id="hint" class="muted"></p>
+      </section>
+
+      <section class="pose-panel" id="pose-panel">
+        <div class="pose-card">
+          <h2>Current pose</h2>
+          <p id="pose-current" class="pose-value muted">waiting…</p>
+        </div>
+        <div class="pose-card">
+          <h2>Target pose</h2>
+          <p id="pose-target" class="pose-value muted">waiting…</p>
+        </div>
+        <div class="pose-card">
+          <h2>Distance / status</h2>
+          <p id="pose-metrics" class="pose-value muted">waiting…</p>
+        </div>
+      </section>
+
+      <section class="debug-row" id="debug-row">
+        <div class="debug-cell">
+          <div class="debug-label">RGB</div>
+          <div class="debug-frame">
+            <img id="rgb-img" alt="rgb" />
+            <p id="rgb-empty" class="empty">waiting</p>
+          </div>
+        </div>
+        <div class="debug-cell">
+          <div class="debug-label">Nav pick</div>
+          <div class="debug-frame">
+            <img id="nav-pick-img" alt="nav pick" />
+            <p id="nav-pick-empty" class="empty">waiting</p>
+          </div>
+          <p id="nav-pick-meta" class="empty debug-meta"></p>
+        </div>
+        <div class="debug-cell">
+          <div class="debug-label">Map · 青/橙/红</div>
+          <div class="debug-frame">
+            <img id="map-img" alt="map" />
+            <p id="map-empty" class="empty">waiting</p>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="agent-rail" id="agent-rail">
+      <section class="rail-panel">
+        <h2>Agent output</h2>
+        <div id="messages" class="scroll-pane"></div>
+      </section>
+      <section class="rail-panel">
+        <h2>Tools</h2>
+        <div id="tools" class="scroll-pane"></div>
+      </section>
+    </aside>
+  </main>
+
+  <dialog id="objectnav-mode-dialog" class="mode-dialog">
+    <form method="dialog" id="objectnav-mode-form">
+      <h3>objnav-100找物</h3>
+      <p class="muted">选择本轮是否删除地图。</p>
+      <label class="mode-option">
+        <input type="radio" name="objectnav-map-mode" value="delete" checked />
+        <span>
+          <strong>删除地图</strong>
+          每条开始前清空 maps，按无图找物搜索。这是默认模式。
+        </span>
+      </label>
+      <label class="mode-option">
+        <input type="radio" name="objectnav-map-mode" value="keep" />
+        <span>
+          <strong>不删除地图</strong>
+          保留已有地图和关键帧，按记忆找物搜索。
+        </span>
+      </label>
+      <div class="mode-actions">
+        <button type="submit" value="cancel" class="mode-cancel">取消</button>
+        <button type="submit" value="confirm">开始</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js?v=objnav2"></script>
+</body>
+</html>

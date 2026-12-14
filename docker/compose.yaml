@@ -1,0 +1,31 @@
+services:
+  nav:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple}
+    image: nav-robot-agent:dev
+    gpus: all
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics,display
+      NAV_ROBOT_PROVIDER_URL: ${NAV_ROBOT_PROVIDER_URL:-http://host.docker.internal:30000/v1}
+      NAV_ROBOT_API_KEY: ${NAV_ROBOT_API_KEY:-dummy}
+      NAV_ROBOT_MODEL: ${NAV_ROBOT_MODEL:-}
+      NAV_ROBOT_TOOL_CALL_FORMAT: ${NAV_ROBOT_TOOL_CALL_FORMAT:-auto}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    volumes:
+      - ${MATTERPORT3D_DIR:-/data/MatterPort3D}:/data/MatterPort3D:ro
+      - ${ROBOT_MEMORY_DIR:-/data/codes/robot_memory}:/data/codes/robot_memory:ro
+      - ../maps:/opt/nav-robot-agent/maps
+      - ../runs:/opt/nav-robot-agent/runs
+    ports:
+      - "8765:8765"
+      - "8767:8767"
+      - "8768:8768"
+      - "18765:18765"
+    stdin_open: true
+    tty: true
+    command: ["stack"]
