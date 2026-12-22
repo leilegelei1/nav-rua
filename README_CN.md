@@ -145,6 +145,31 @@ nav-robot-agent agent-server \
 ./scripts/stop_nav_stack.sh
 ```
 
+### Google Colab
+
+> [!IMPORTANT]
+> **我们更推荐使用网页版 Google Colab**（`https://colab.research.google.com`）。VS Code 的 Colab 插件存在 **不能使用上传控件上传文件（`files.upload()`）**、**无法正常显示内嵌网页（以及 `eval_js` 阻塞卡住）** 等问题，会影响使用体验。
+
+仓库提供中英文两个功能一致的 notebook：
+
+| Notebook | 语言 |
+| --- | --- |
+| [`notebooks/colab_nav_robot_agent.ipynb`](notebooks/colab_nav_robot_agent.ipynb) | 中文 |
+| [`notebooks/colab_nav_robot_agent_en.ipynb`](notebooks/colab_nav_robot_agent_en.ipynb) | 英文 |
+
+使用方法：
+
+1. 将对应 notebook 上传到 **网页版 Google Colab**，并将运行时切换为 **GPU**。
+2. 按顺序运行各单元格。在 **第 2 节** 中：
+   - 网页版可直接上传打包为 `nav_robot_agent.zip` 或 `nav-rua.zip` 的仓库压缩包（也可直接拖到 `/content/`）；
+   - 或手动上传工程目录 / `nav_robot_agent.zip` / `nav-rua.zip` 到 Google Drive，设置 `USE_DRIVE = True` 并按需填写 `DRIVE_PROJECT`（在 VS Code 中执行时只能通过这种方式或手动放到 `/content/`）。
+3. 在 **第 7 节** 挂载 Google Drive 或将 `SCENES_DIR` 指向包含 `mp3d/<scan_id>/<scan_id>.glb` 的目录。
+4. 在 **第 9 节** 填写模型名、OpenAI-compatible `/v1` 地址和 API Key（推荐写入 **Colab 密钥 / Secrets**，名称为 `NAV_ROBOT_API_KEY`，或在运行时输入，不要写进 notebook）。
+5. 在 **第 12 节**：使用网页版 Colab 时可将 `USE_COLAB_IFRAME = True` 直接查看内嵌实验页或代理地址；在 VS Code 中保持 `USE_COLAB_IFRAME = False`，跳过 `serve_kernel_port_as_iframe` 和 `eval_js`，直接通过 `cloudflared` 隧道生成临时公网链接打开实验页。
+6. 使用完毕后运行 **第 13 节** 查看日志或停止 `cloudflared`、`agent`、`mcp` 和 `vlnce`。
+
+更多说明见 [Colab 运行](docs/colab.md)。
+
 ### Docker
 
 > [!IMPORTANT]

@@ -145,6 +145,29 @@ Open `http://127.0.0.1:8765`, enter an episode ID, confirm it, then send command
 ./scripts/stop_nav_stack.sh
 ```
 
+### Google Colab
+
+> [!IMPORTANT]
+> **We strongly recommend running the notebooks in the web version of Google Colab** (`https://colab.research.google.com`). The **VS Code Colab extension** has limitations—such as not supporting the file upload widget (`files.upload()`) and failing to display embedded web pages (or hanging on `eval_js`)—which significantly degrades the experience.
+
+Two notebooks are provided with identical functionality:
+
+| Notebook | Language |
+| --- | --- |
+| [`notebooks/colab_nav_robot_agent_en.ipynb`](notebooks/colab_nav_robot_agent_en.ipynb) | English |
+| [`notebooks/colab_nav_robot_agent.ipynb`](notebooks/colab_nav_robot_agent.ipynb) | Chinese |
+
+Usage:
+
+1. Upload the notebook to **Google Colab (web browser)** and switch the runtime to **GPU**.
+2. Run the cells in order. In **Section 2**, either upload the repo packaged as `nav_robot_agent.zip` / `nav-rua.zip` (when using the Colab web UI), place the zip directly in `/content/`, or upload the folder/zip to Google Drive and set `USE_DRIVE = True` (and optionally `DRIVE_PROJECT`). When running in VS Code, you must upload via Google Drive or `/content/` manually.
+3. In **Section 7**, mount Google Drive or point `SCENES_DIR` to your Matterport3D GLB directory (`mp3d/<scan_id>/<scan_id>.glb`).
+4. In **Section 9**, configure your model name, OpenAI-compatible `/v1` endpoint, and API key (prefer **Colab Secrets** with key name `NAV_ROBOT_API_KEY`, or enter it at the runtime prompt—do not commit API keys).
+5. In **Section 12**, set `USE_COLAB_IFRAME = True` in the Colab web browser to use the embedded UI / port proxy directly; keep `USE_COLAB_IFRAME = False` in VS Code to skip `serve_kernel_port_as_iframe` and `eval_js` and open the lab UI via a temporary `cloudflared` tunnel URL instead.
+6. Run **Section 13** to inspect logs or stop `cloudflared`, `agent`, `mcp`, and `vlnce`.
+
+More details are in [Colab](docs/colab.md).
+
 ### Docker
 
 > [!IMPORTANT]
