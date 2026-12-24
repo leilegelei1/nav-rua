@@ -22,6 +22,7 @@ from .dataset import (
 )
 from .dump import TrajectoryDumper, make_dump_dir
 from .env import ACTIONS, VLNCEEnv
+from .navmesh import default_navmesh_cache_dir, ensure_navmeshes_for_episodes
 
 logger = logging.getLogger(__name__)
 
@@ -39,10 +40,11 @@ except ImportError:  # pragma: no cover
 class EnvSession(object):
     """Single-env session with optional trajectory dump."""
 
-    def __init__(self, dump_root=DEFAULT_DUMP_ROOT, dump_enabled=True):
-        # type: (str, bool) -> None
+    def __init__(self, dump_root=DEFAULT_DUMP_ROOT, dump_enabled=True, navmesh_cache_dir=None):
+        # type: (str, bool, Optional[str]) -> None
         self.dump_root = dump_root
         self.dump_enabled_default = dump_enabled
+        self.navmesh_cache_dir = navmesh_cache_dir
         self.lock = threading.Lock()
         self.env = None  # type: Optional[VLNCEEnv]
         self.dumper = None  # type: Optional[TrajectoryDumper]
@@ -81,6 +83,7 @@ class EnvSession(object):
             width=width,
             height=height,
             gpu_device_id=gpu_device_id,
+            navmesh_cache_dir=self.navmesh_cache_dir,
         )
         obs = self.env.get_observation()
 
@@ -467,7 +470,36 @@ def build_parser():
         action="store_true",
         help="Disable trajectory dumps unless /reset sets dump=true",
     )
+    p.add_argument(
+        "--episodes-json",
+        default=os.environ.get("VLNCE_EPISODES_JSON", DEFAULT_EPISODES_JSON),
+        help="Episodes JSON checked for missing .navmesh on startup",
+    )
+    p.add_argument(
+        "--scenes-dir",
+        default=os.environ.get("VLNCE_SCENES_DIR", DEFAULT_SCENES_DIR),
+        help="Scenes root directory checked for missing .navmesh on startup",
+    )
+    p.add_argument(
+        "--navmesh-cache-dir",
+        default=default_navmesh_cache_dir(),
+        help="Fallback cache directory when scene directory is read-only",
+    )
+    p.add_argument(
+        "--skip-navmesh-check",
+        action="store_true",
+        default=os.environ.get("VLNCE_SKIP_NAVMESH_CHECK", "0").lower()
+        in ("1", "true", "yes", "on"),
+        help="Skip startup batch navmesh check (per-GLB check on /reset remains active)",
+    )
     return p
+
+
+def _split_episodes_arg(value):
+    # type: (Optional[str]) -> List[str]
+    if not value:
+        return []
+    return [part.strip() for part in str(value).split(os.pathsep) if part.strip()]
 
 
 def main(argv=None):
@@ -477,8 +509,41 @@ def main(argv=None):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = build_parser().parse_args(argv)
+    if not args.skip_navmesh_check:
+        episodes_jsons = _split_episodes_arg(args.episodes_json)
+        existing_jsons = [p for p in episodes_jsons if os.path.isfile(p)]
+        if existing_jsons:
+            result = ensure_navmeshes_for_episodes(
+                episodes_jsons=existing_jsons,
+                scenes_dir=args.scenes_dir,
+                cache_dir=args.navmesh_cache_dir,
+                skip_missing=True,
+            )
+            if result["missing_scenes"]:
+                logger.warning(
+                    "Navmesh check skipped %d missing scene GLB(s) under %s: %s",
+                    len(result["missing_scenes"]),
+                    args.scenes_dir,
+                    ", ".join(result["missing_scenes"]),
+                )
+            logger.info(
+                "Navmesh startup check: checked=%d existing=%d extracted=%d missing_scenes=%d",
+                len(result["scenes"]),
+                len(result["existing"]),
+                len(result["extracted"]),
+                len(result["missing_scenes"]),
+            )
+        else:
+            logger.warning(
+                "Skipping startup navmesh check; episodes JSON not found: %s",
+                args.episodes_json,
+            )
     global SESSION
-    SESSION = EnvSession(dump_root=args.dump_root, dump_enabled=not args.no_dump)
+    SESSION = EnvSession(
+        dump_root=args.dump_root,
+        dump_enabled=not args.no_dump,
+        navmesh_cache_dir=args.navmesh_cache_dir,
+    )
     server = HTTPServer((args.host, args.port), VlnceHandler)
     logger.info(
         "VLNCE server listening on http://%s:%s (dump_root=%s)",

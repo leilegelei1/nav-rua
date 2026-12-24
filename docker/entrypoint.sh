@@ -8,6 +8,7 @@ mkdir -p maps runs .nav_stack/logs vlnce_dumps
 
 export VLNCE_PYTHON="${VLNCE_PYTHON:-/opt/conda/envs/vlnce/bin/python}"
 export AGENT_PYTHON="${AGENT_PYTHON:-/opt/conda/envs/agent/bin/python}"
+export VLNCE_NAVMESH_CACHE_DIR="${VLNCE_NAVMESH_CACHE_DIR:-${ROOT}/.nav_stack/navmeshes}"
 export PATH="/opt/conda/envs/agent/bin:${PATH}"
 export PYTHONPATH="${ROOT}/mcps:${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 

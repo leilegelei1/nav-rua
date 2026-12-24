@@ -14,6 +14,10 @@ VLNCE_HOST="${VLNCE_HOST:-127.0.0.1}"
 VLNCE_PORT="${VLNCE_PORT:-18765}"
 VLNCE_PYTHON="${VLNCE_PYTHON:-/home/lenovo/miniconda3/envs/vlnce/bin/python}"
 VLNCE_DUMP_ROOT="${VLNCE_DUMP_ROOT:-$ROOT/vlnce_dumps}"
+VLNCE_EPISODES_JSON="${VLNCE_EPISODES_JSON:-$ROOT/data/opennav_r2r_ce_100.json}"
+VLNCE_SCENES_DIR="${VLNCE_SCENES_DIR:-/data/MatterPort3D}"
+VLNCE_NAVMESH_CACHE_DIR="${VLNCE_NAVMESH_CACHE_DIR:-$STATE_DIR/navmeshes}"
+VLNCE_SKIP_NAVMESH_CHECK="${VLNCE_SKIP_NAVMESH_CHECK:-0}"
 
 MCP_HOST="${NAV_ROBOT_MCP_HOST:-127.0.0.1}"
 MCP_PORT="${NAV_ROBOT_MCP_PORT:-8767}"
@@ -87,13 +91,32 @@ else
     echo "      export VLNCE_PYTHON=/path/to/vlnce/bin/python" >&2
     exit 1
   fi
-  mkdir -p "$VLNCE_DUMP_ROOT"
+  mkdir -p "$VLNCE_DUMP_ROOT" "$VLNCE_NAVMESH_CACHE_DIR"
+  case "${VLNCE_SKIP_NAVMESH_CHECK,,}" in
+    1|true|yes|on)
+      echo "[skip] navmesh check disabled (VLNCE_SKIP_NAVMESH_CHECK=$VLNCE_SKIP_NAVMESH_CHECK)"
+      ;;
+    *)
+      echo "[navmesh] checking GLB navmesh files (episodes=$VLNCE_EPISODES_JSON scenes_dir=$VLNCE_SCENES_DIR)"
+      PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+        "$VLNCE_PYTHON" "$ROOT/scripts/ensure_navmesh.py" \
+          --episodes-json "$VLNCE_EPISODES_JSON" \
+          --scenes-dir "$VLNCE_SCENES_DIR" \
+          --cache-dir "$VLNCE_NAVMESH_CACHE_DIR"
+      ;;
+  esac
   echo "[start] VLNCE via $VLNCE_PYTHON"
   nohup env PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    VLNCE_EPISODES_JSON="$VLNCE_EPISODES_JSON" \
+    VLNCE_SCENES_DIR="$VLNCE_SCENES_DIR" \
+    VLNCE_NAVMESH_CACHE_DIR="$VLNCE_NAVMESH_CACHE_DIR" \
     "$VLNCE_PYTHON" -m vlnce.server \
       --host "$VLNCE_HOST" \
       --port "$VLNCE_PORT" \
       --dump-root "$VLNCE_DUMP_ROOT" \
+      --episodes-json "$VLNCE_EPISODES_JSON" \
+      --scenes-dir "$VLNCE_SCENES_DIR" \
+      --navmesh-cache-dir "$VLNCE_NAVMESH_CACHE_DIR" \
     >"$LOG_DIR/vlnce.log" 2>&1 &
   echo $! >"$STATE_DIR/vlnce.pid"
   wait_http "${VLNCE_URL%/}/health" "VLNCE" 180

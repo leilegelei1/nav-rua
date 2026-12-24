@@ -128,6 +128,12 @@ source .nav_stack/env.sh
 - MCP：`http://127.0.0.1:8767/mcp`
 - 地图调试：`http://127.0.0.1:8768`
 
+`start_nav_stack.sh` 与 `vlnce.server` 启动前会自动检查 `.glb` 是否已有同名 `.navmesh`，缺失时调用 `scripts/ensure_navmesh.py` 提取（若场景目录只读，如 Docker `:ro` 挂载，则回退保存到 `VLNCE_NAVMESH_CACHE_DIR`，默认 `.nav_stack/navmeshes`）。`/reset` 加载任意场景时也会兜底检查。手动提前检查/提取：
+
+```bash
+"$VLNCE_PYTHON" scripts/ensure_navmesh.py --episodes-json data/opennav_r2r_ce_100.json --scenes-dir /data/MatterPort3D
+```
+
 日志在 `.nav_stack/logs/`。
 
 ### 3. 启动实验网页

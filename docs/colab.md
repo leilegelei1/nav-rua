@@ -92,6 +92,7 @@ VLNCE 需要带上仓库根目录的 `PYTHONPATH`，并设置 EGL 环境变量�
 ```bash
 export PYTHONPATH=/content/nav-robot-agent
 export __EGL_VENDOR_LIBRARY_FILENAMES=/content/nav-robot-agent/.nav_stack/10_nvidia.json
+"$VLNCE_PYTHON" scripts/ensure_navmesh.py --episodes-json data/opennav_r2r_ce_100.json --scenes-dir /data/MatterPort3D
 "$VLNCE_PYTHON" -m vlnce.server --host 127.0.0.1 --port 18765
 ```
 

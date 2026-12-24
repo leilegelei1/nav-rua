@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .dataset import Episode, map_scene_id
+from .navmesh import ensure_sim_navmesh
 
 try:
     import habitat_sim
@@ -148,6 +149,7 @@ class VLNCEEnv:
         hfov: float = 90.0,
         sensor_height: float = 1.25,
         gpu_device_id: int = 0,
+        navmesh_cache_dir: Optional[str] = None,
     ) -> None:
         _require_habitat_sim()
         self.episode = episode
@@ -172,6 +174,12 @@ class VLNCEEnv:
                 sensor_height=sensor_height,
                 gpu_device_id=gpu_device_id,
             )
+        )
+        self.navmesh_path = ensure_sim_navmesh(
+            self.sim,
+            episode.scene_path,
+            cache_dir=navmesh_cache_dir,
+            habitat_sim_mod=habitat_sim,
         )
         self.reset()
 
