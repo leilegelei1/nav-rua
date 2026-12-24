@@ -16,20 +16,23 @@ from PIL import Image
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
-ANALYZE_PROMPT = """You are writing a visual memory of one indoor robot keyframe. Use only what is visible. Do not invent objects.
+ANALYZE_PROMPT = """You are building a searchable spatiotemporal visual memory from one indoor robot camera frame. Record only what is clearly visible—never guess or invent unseen items.
 
-Return one JSON object and nothing else. No markdown.
+Output a single raw JSON object (no markdown fences, no extra commentary):
 {
-  "room": "living room",
-  "key_pois": ["tv", "cabinet", "sofa", "side table", "chair", "keys"],
-  "content": "This is a living room and the camera faces the left wall. A black flat-screen tv hangs on the left wall, with a low wooden cabinet directly under it. A gray three-seat sofa is to the right of the tv, separated from the cabinet by a walkway. A small side table touches the sofa's right arm, and a wooden dining chair is to the right of that table. The chair is not a sofa. A set of metal keys lies on the side table. The floor is wood, and a closed door is on the far right."
+  "room": "lounge",
+  "key_pois": ["remote", "cup", "glasses", "sofa", "coffee table", "armchair", "stool", "tv", "cabinet"],
+  "content": "View facing the north side of a lounge. A black TV remote, a white ceramic cup, and metal-framed glasses rest on a low walnut coffee table in the center. Directly behind the table is a beige sofa with two gray cushions; a dark leather armchair sits to its left across a narrow walkway, and a round wooden stool stands to its right. A wall-mounted TV hangs above a closed wood cabinet along the far wall. Distinct signage reads 'BAR' above a recessed counter on the far right, with an open passage leading toward the pool area."
 }
 
-room: one of living room, bedroom, kitchen, bathroom, hallway, dining room, balcony, study. Use "unknown" if you cannot tell.
-
-key_pois: a list of short object names for lookup. Names only. No color, count, position, or full sentences. Keep one name per object type. Include common furniture and fixtures when visible, for example tv, chair, sofa, stool, bench, cushion, table, drawer, counter, cabinet, bed, picture, plant, sink, toilet, towel, shower, bathtub, fireplace, gym equipment, clothes. Also look for small objects, for example keys, remote, phone, glasses, cup, bottle, book, wallet, watch, shoes. Skip anything you cannot see. Do not merge categories: a chair is not a sofa, a stool is not a chair, a cushion is not the furniture under it.
-
-content: a detailed description of this view. Name the objects, their color, and their type, then describe where each one is relative to the others: left, right, in front, behind, above, below, beside, across, between, against the wall, or blocking the way. Also describe the floor, doors, windows, and open space. If two instances of the same type are visible, describe them separately here.
+Field rules:
+- room: choose the best concise indoor label from living room, bedroom, kitchen, bathroom, hallway, dining room, balcony, study, office, entryway, lounge, bar, stairs, gym, storage room. Only use "bathroom" when clear bathroom fixtures (toilet, shower, bathtub, or vanity sink) are visible; do not confuse a bar/wet bar sink with a bathroom. Use "unknown" when uncertain.
+- key_pois: short, lookup-friendly noun phrases (names only; no colors, counts, positions, or sentences; deduplicated by type).
+  1) Prioritize small, portable, or frequently misplaced objects whenever visible—such as keys, remote, phone, wallet, glasses, earbuds, watch, charger, cup, bottle, umbrella, medicine box, bag, hat, pen, book, shoes, slippers—so large furniture does not crowd them out.
+  2) Include visible furniture, fixtures, and landmarks (e.g., tv, monitor, chair, sofa, stool, bench, cushion, table, desk, chest of drawers, counter, cabinet, bed, sink, toilet, towel, shower, bathtub, fireplace, gym equipment, picture, plant, clothes, pool table).
+  3) Keep category boundaries strict: chair != sofa, stool != chair, bench != sofa, cushion != the seat beneath it.
+  4) Omit generic floor, wall, or ceiling entries and anything not visibly confirmed.
+- content: one factual, information-dense paragraph for downstream retrieval and localization. State the room and facing direction, then anchor each notable object with its color/material and spatial relationship (on, beside, left/right of, behind, above, below, between, across the walkway, against the wall). Call out small items and where they sit, distinguish multiple instances of the same type separately, note readable text/signs if present, and mention open passages, doorways, or stairs. Skip bland wall/floor/ceiling descriptions unless distinctive.
 """
 
 

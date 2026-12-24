@@ -145,6 +145,30 @@ Open `http://127.0.0.1:8765`, enter an episode ID, confirm it, then send command
 ./scripts/stop_nav_stack.sh
 ```
 
+### Pure MCP vs Coding Mode
+
+By default the agent runs in **pure MCP mode** (`NAV_ROBOT_AGENT_MODE=mcp`), with Codex `lightweight=True` and no coding tools registered.
+
+To enable multi-turn Python coding without exposing the host shell, switch to **coding mode** (`NAV_ROBOT_AGENT_MODE=coding`). `mcp_vlnce` then registers three MCP tools backed by a persistent per-session `bubblewrap` (`bwrap`) Python kernel (`run_python`, `reset_python`, `list_workspace_files`):
+
+```bash
+export NAV_ROBOT_AGENT_MODE=coding
+# Optional limits / workspace path:
+# export NAV_ROBOT_CODING_WORKSPACE_ROOT="$PWD/.nav_stack/coding_workspaces"
+# export NAV_ROBOT_CODING_TIMEOUT_S=30
+# export NAV_ROBOT_CODING_MEMORY_MB=1024
+# export NAV_ROBOT_CODING_IDLE_TTL_S=600
+
+./scripts/start_nav_stack.sh
+source .nav_stack/env.sh
+nav-robot-agent agent-server \
+  --model "$NAV_ROBOT_MODEL" \
+  --provider-url "$NAV_ROBOT_PROVIDER_URL" \
+  --agent-mode "$NAV_ROBOT_AGENT_MODE"
+```
+
+Memory variables and `/workspace` files persist across turns within each `session_id`. Because `bwrap` runs with `--unshare-all` and `--clearenv`, the sandbox has **no network access** and cannot expose ports (e.g., `localhost:8080`) to the host browser; generated files are readable on the host under `.nav_stack/coding_workspaces/<session_id>/`.
+
 ### Google Colab
 
 > [!IMPORTANT]

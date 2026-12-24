@@ -145,6 +145,30 @@ nav-robot-agent agent-server \
 ./scripts/stop_nav_stack.sh
 ```
 
+### 纯 MCP 模式与 Coding 模式
+
+默认运行在**纯 MCP 模式**（`NAV_ROBOT_AGENT_MODE=mcp`）：Codex 保持 `lightweight=True`，不注册任何代码执行工具，零额外 token 开销。
+
+需要让 Agent 做多轮写代码/数据分析时，切换到 **Coding 模式**（`NAV_ROBOT_AGENT_MODE=coding`）。此时 Codex 仍不打开宿主机 `shell_tool`，而是由 `mcp_vlnce` 注册三个基于常驻 `bubblewrap`（`bwrap`）Python kernel 的受控工具：`run_python`、`reset_python`、`list_workspace_files`：
+
+```bash
+export NAV_ROBOT_AGENT_MODE=coding
+# 可选配置：
+# export NAV_ROBOT_CODING_WORKSPACE_ROOT="$PWD/.nav_stack/coding_workspaces"
+# export NAV_ROBOT_CODING_TIMEOUT_S=30
+# export NAV_ROBOT_CODING_MEMORY_MB=1024
+# export NAV_ROBOT_CODING_IDLE_TTL_S=600
+
+./scripts/start_nav_stack.sh
+source .nav_stack/env.sh
+nav-robot-agent agent-server \
+  --model "$NAV_ROBOT_MODEL" \
+  --provider-url "$NAV_ROBOT_PROVIDER_URL" \
+  --agent-mode "$NAV_ROBOT_AGENT_MODE"
+```
+
+同一个 `session_id` 内的内存变量与 `/workspace` 文件可跨轮次保留；沙箱使用 `--unshare-all` 与 `--clearenv`，**完全断网且隔离端口**（在沙箱里起 `localhost:8080` 宿主机浏览器无法访问），生成的文件可在宿主机 `.nav_stack/coding_workspaces/<session_id>/` 下直接查看。
+
 ### Google Colab
 
 > [!IMPORTANT]
