@@ -15,6 +15,20 @@ def env_provider_url(default: str | None = None) -> str | None:
     return os.environ.get("NAV_ROBOT_PROVIDER_URL") or default
 
 
+AGENT_MODES = ("mcp", "coding")
+
+
+def normalize_agent_mode(value: str | None, default: str = "mcp") -> str:
+    raw = (value or default).strip().lower()
+    if raw not in AGENT_MODES:
+        raise ValueError(f"Unsupported agent mode {value!r}; expected one of {AGENT_MODES}")
+    return raw
+
+
+def env_agent_mode(default: str = "mcp") -> str:
+    return normalize_agent_mode(os.environ.get("NAV_ROBOT_AGENT_MODE"), default=default)
+
+
 def env_tool_call_format(default: str = "auto") -> str:
     return os.environ.get("NAV_ROBOT_TOOL_CALL_FORMAT") or default
 

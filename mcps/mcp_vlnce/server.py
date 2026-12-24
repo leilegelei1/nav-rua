@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
@@ -16,11 +17,17 @@ from mcp_vlnce.client import VlnceClient, decode_rgb_jpeg
 from mcp_vlnce.mapping_session import get_session, ok_json
 from mcp_vlnce.memory import KeyframeMemory
 from mcp_vlnce.pose import StartFrame
+from mcp_vlnce.python_sandbox import (
+    PersistentPythonSandboxManager,
+    SandboxConfig,
+    default_coding_workspace_root,
+)
 
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP("vlnce")
 _client: VlnceClient | None = None
+_sandbox_manager: PersistentPythonSandboxManager | None = None
 _memory = KeyframeMemory(max_frames=int(os.environ.get("VLNCE_MEM_MAX_FRAMES", "32")))
 _origin: StartFrame | None = None
 _origin_episode_id: str | None = None
@@ -1180,6 +1187,85 @@ def get_point3d_from_kf(kf_id: int, u: float, v: float) -> str:
         return ok_json({"success": False, "error": str(exc)})
 
 
+def _parse_ro_binds(values: list[str] | None) -> tuple[tuple[str, str], ...]:
+    binds: list[tuple[str, str]] = []
+    for raw in values or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if ":" in text:
+            src, dst = text.split(":", 1)
+        else:
+            src, dst = text, text
+        src = src.strip()
+        dst = dst.strip()
+        if not src or not dst:
+            raise ValueError(f"Invalid --coding-ro-bind value: {raw!r} (expected SRC[:DST])")
+        binds.append((src, dst))
+    return tuple(binds)
+
+
+def _env_coding_default() -> bool:
+    mode = os.environ.get("NAV_ROBOT_AGENT_MODE", "").strip().lower()
+    if mode == "coding":
+        return True
+    if mode == "mcp":
+        return False
+    raw = os.environ.get("NAV_ROBOT_ENABLE_CODING", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def register_coding_tools(
+    target_mcp: FastMCP,
+    manager: PersistentPythonSandboxManager,
+) -> None:
+    """Register persistent bwrap-sandboxed Python tools on ``target_mcp``."""
+    existing = {getattr(t, "name", "") for t in target_mcp._tool_manager.list_tools()}  # noqa: SLF001
+
+    if "run_python" not in existing:
+        @target_mcp.tool()
+        def run_python(
+            code: str,
+            session_id: str = "default",
+            timeout_s: float | None = None,
+            reset: bool = False,
+        ) -> str:
+            """Execute Python in a persistent bubblewrap-sandboxed kernel.
+
+            Variables, imports, and functions persist across calls within the same
+            ``session_id``, and files under ``/workspace`` persist on disk. Network
+            access and host files outside ``/workspace`` are isolated.
+            """
+            return ok_json(
+                manager.run(
+                    code,
+                    session_id=session_id,
+                    timeout_s=timeout_s,
+                    reset=reset,
+                )
+            )
+
+    if "reset_python" not in existing:
+        @target_mcp.tool()
+        def reset_python(
+            session_id: str = "default",
+            clear_files: bool = False,
+        ) -> str:
+            """Restart the persistent Python kernel for ``session_id``.
+
+            Set ``clear_files=True`` to also remove files inside ``/workspace``.
+            """
+            return ok_json(
+                manager.reset(session_id=session_id, clear_files=clear_files)
+            )
+
+    if "list_workspace_files" not in existing:
+        @target_mcp.tool()
+        def list_workspace_files(session_id: str = "default") -> str:
+            """List files stored in the sandbox ``/workspace`` for ``session_id``."""
+            return ok_json(manager.list_files(session_id=session_id))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mcp_vlnce")
     parser.add_argument(
@@ -1246,6 +1332,44 @@ def build_parser() -> argparse.ArgumentParser:
             "(also via NAV_ROBOT_ENABLE_VLM_MEMORY=0)."
         ),
     )
+    parser.add_argument(
+        "--enable-coding",
+        action=argparse.BooleanOptionalAction,
+        default=_env_coding_default(),
+        help=(
+            "Expose persistent bwrap-sandboxed Python MCP tools (coding mode). "
+            "Default off (pure MCP mode). Also controlled by NAV_ROBOT_AGENT_MODE=coding."
+        ),
+    )
+    parser.add_argument(
+        "--coding-workspace-root",
+        default=str(default_coding_workspace_root()),
+        help="Host root directory for per-session sandbox /workspace mounts.",
+    )
+    parser.add_argument(
+        "--coding-timeout-s",
+        type=float,
+        default=float(os.environ.get("NAV_ROBOT_CODING_TIMEOUT_S", "30")),
+        help="Default per-call timeout (seconds) for run_python.",
+    )
+    parser.add_argument(
+        "--coding-memory-mb",
+        type=int,
+        default=int(os.environ.get("NAV_ROBOT_CODING_MEMORY_MB", "1024")),
+        help="Memory limit (RLIMIT_AS, MB) inside the sandbox Python kernel.",
+    )
+    parser.add_argument(
+        "--coding-idle-ttl-s",
+        type=float,
+        default=float(os.environ.get("NAV_ROBOT_CODING_IDLE_TTL_S", "600")),
+        help="Idle seconds before a persistent Python kernel is reaped.",
+    )
+    parser.add_argument(
+        "--coding-ro-bind",
+        action="append",
+        default=None,
+        help="Extra read-only bind mount SRC[:DST] exposed inside coding sandbox (repeatable).",
+    )
     return parser
 
 
@@ -1254,9 +1378,32 @@ def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     os.environ["VLNCE_SERVER_URL"] = args.vlnce_url
     os.environ["NAV_ROBOT_MAP_ROOT"] = args.map_root
-    global _client
+    global _client, _sandbox_manager
     _client = VlnceClient(args.vlnce_url)
     reset_local_state()
+    if args.enable_coding:
+        _sandbox_manager = PersistentPythonSandboxManager(
+            SandboxConfig(
+                workspace_root=Path(args.coding_workspace_root).expanduser().resolve(),
+                default_timeout_s=float(args.coding_timeout_s),
+                memory_mb=int(args.coding_memory_mb),
+                idle_ttl_s=float(args.coding_idle_ttl_s),
+                ro_binds=_parse_ro_binds(args.coding_ro_bind),
+            )
+        )
+        register_coding_tools(mcp, _sandbox_manager)
+        logger.info(
+            "Agent mode=coding (persistent bwrap Python tools enabled, workspace_root=%s)",
+            _sandbox_manager.config.workspace_root,
+        )
+        print(
+            f"[mcp_vlnce] mode=coding workspace_root={_sandbox_manager.config.workspace_root}",
+            flush=True,
+        )
+    else:
+        _sandbox_manager = None
+        logger.info("Agent mode=mcp (pure MCP mode; coding tools disabled)")
+        print("[mcp_vlnce] mode=mcp", flush=True)
     session = get_session()
     session.configure_root(args.map_root)
     mem = session.configure_vlm_memory_allowed(bool(args.enable_vlm_memory))
@@ -1300,6 +1447,8 @@ def main(argv: list[str] | None = None) -> None:
         else:
             mcp.run(transport="stdio")
     finally:
+        if _sandbox_manager is not None:
+            _sandbox_manager.close_all()
         session.stop_debug()
         if _client is not None:
             _client.close()

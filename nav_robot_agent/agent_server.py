@@ -24,6 +24,7 @@ from nav_robot_agent.agents.codex.vln_prompt import (
     ALL_NAV_SKILLS,
     BASE_SYSTEM_PROMPT,
     skill_specs_for_paths,
+    system_prompt_for_mode,
 )
 from nav_robot_agent.config import make_run_dir
 from nav_robot_agent.objectnav_batch import ObjectNavBatchRunner, load_objectnav_episodes
@@ -113,6 +114,7 @@ class AgentLabConfig:
     reasoning_effort: str = "low"
     max_turns: int = 0
     tool_call_format: str = "auto"
+    agent_mode: str = "mcp"
     episodes_json: str | None = None
     scenes_dir: str | None = None
     objectnav_episodes_json: str | None = None
@@ -158,6 +160,7 @@ class AgentLabService:
             "provider_url": self.config.provider_url,
             "vlnce_url": self.config.vlnce_url,
             "mcp_url": self.config.mcp_url,
+            "agent_mode": self.config.agent_mode,
             "map_debug_url": self.config.map_debug_url,
             "map_root": self.config.map_root,
             "episode_id": self.episode_id,
@@ -187,6 +190,7 @@ class AgentLabService:
                 timeout_s=600.0,
                 reasoning_effort=self.config.reasoning_effort,
                 max_turns=self.config.max_turns,
+                agent_mode=self.config.agent_mode,
                 run_store=self.run_store,
                 on_episode_begin=self._on_opennav_episode_begin,
                 on_live_run=self._on_opennav_live_run,
@@ -196,6 +200,7 @@ class AgentLabService:
             self.opennav.map_root = self.config.map_root
             self.opennav.mcp_url = self.config.mcp_url
             self.opennav.vlnce_url = self.config.vlnce_url
+            self.opennav.agent_mode = self.config.agent_mode
             self.opennav.run_store = self.run_store
             self.opennav.on_live_run = self._on_opennav_live_run
             self.opennav.on_episode_begin = self._on_opennav_episode_begin
@@ -272,6 +277,7 @@ class AgentLabService:
                 timeout_s=900.0,
                 reasoning_effort=self.config.reasoning_effort,
                 max_turns=self.config.max_turns,
+                agent_mode=self.config.agent_mode,
                 run_store=self.run_store,
                 on_episode_begin=self._on_opennav_episode_begin,
                 on_live_run=self._on_opennav_live_run,
@@ -282,6 +288,7 @@ class AgentLabService:
             self.objectnav.map_root = self.config.map_root
             self.objectnav.mcp_url = self.config.mcp_url
             self.objectnav.vlnce_url = self.config.vlnce_url
+            self.objectnav.agent_mode = self.config.agent_mode
             self.objectnav.run_store = self.run_store
             self.objectnav.on_live_run = self._on_opennav_live_run
             self.objectnav.on_episode_begin = self._on_opennav_episode_begin
@@ -481,7 +488,9 @@ class AgentLabService:
                 reasoning_effort=self.config.reasoning_effort,
                 cwd=str(Path.cwd()),
                 mcp_servers=[McpServerSpec(name="vlnce", url=self.config.mcp_url)],
-                system_prompt=BASE_SYSTEM_PROMPT,
+                system_prompt=system_prompt_for_mode(
+                    BASE_SYSTEM_PROMPT, self.config.agent_mode
+                ),
                 skills=skill_specs_for_paths(ALL_NAV_SKILLS),
                 lightweight=True,
             )

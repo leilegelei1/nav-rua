@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 from nav_robot_agent.config import (
+    AGENT_MODES,
+    env_agent_mode,
     env_api_key,
     env_provider_url,
     env_tool_call_format,
@@ -73,6 +75,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="ObjectNav episode file for objnav-100 object-goal eval "
         "(default: data/objectnav_mp3d_val_100.json)",
     )
+    lab.add_argument(
+        "--agent-mode",
+        default=env_agent_mode(),
+        choices=list(AGENT_MODES),
+        help=(
+            "Execution mode: mcp (pure MCP tools only, default) or coding "
+            "(also enable persistent bwrap-sandboxed Python MCP tools). "
+            "Env: NAV_ROBOT_AGENT_MODE"
+        ),
+    )
     add_tool_call_format_arg(lab)
 
     return parser
@@ -106,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
                 reasoning_effort=args.reasoning_effort,
                 max_turns=args.max_turns,
                 tool_call_format=args.tool_call_format,
+                agent_mode=args.agent_mode,
                 episodes_json=args.episodes_json,
                 scenes_dir=args.scenes_dir,
                 objectnav_episodes_json=args.objectnav_episodes_json,

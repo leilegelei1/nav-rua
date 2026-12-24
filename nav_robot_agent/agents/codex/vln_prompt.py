@@ -153,6 +153,25 @@ def build_objectnav_memory_prompt(
     ).format(category=category, spoken=spoken, instruction=instruction)
 
 
+CODING_MODE_PROMPT = """
+## Sandboxed Python coding tools (coding mode enabled)
+You also have access to a persistent bubblewrap-sandboxed Python kernel via MCP tools:
+- `run_python(code, session_id='default', timeout_s=None, reset=False)`: execute Python code in a persistent session kernel (variables, imports, and functions persist across turns; files in `/workspace` persist across turns). Network access and host files outside `/workspace` are isolated.
+- `reset_python(session_id='default', clear_files=False)`: restart the session kernel (and optionally delete `/workspace` files).
+- `list_workspace_files(session_id='default')`: list files currently stored in `/workspace`.
+
+Use these tools only when writing/running Python helps solve calculations, data analysis, or verification. If a call times out or crashes, the kernel restarts automatically while files in `/workspace` remain intact.
+"""
+
+
+def system_prompt_for_mode(base_prompt: str, agent_mode: str = "mcp") -> str:
+    """Append coding-tool instructions only when ``agent_mode == 'coding'``."""
+    mode = (agent_mode or "mcp").strip().lower()
+    if mode == "coding":
+        return base_prompt.rstrip() + "\n" + CODING_MODE_PROMPT.lstrip()
+    return base_prompt
+
+
 def skill_specs_for_paths(paths: tuple[Path, ...] | list[Path] = ALL_NAV_SKILLS):
     """Return SkillSpec list for CodexAgent (imported lazily by callers)."""
     from nav_robot_agent.agents.codex.agent import SkillSpec

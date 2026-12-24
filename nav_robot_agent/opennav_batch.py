@@ -21,6 +21,7 @@ from nav_robot_agent.agents.codex.vln_prompt import (
     VLN_INSTRUCTION_NAV_SKILL,
     build_vln_user_prompt,
     skill_specs_for_paths,
+    system_prompt_for_mode,
 )
 from nav_robot_agent.config import make_run_dir
 from nav_robot_agent.run_store import RunStore
@@ -196,6 +197,7 @@ class OpenNavBatchRunner:
     timeout_s: float = 600.0
     reasoning_effort: str = "low"
     max_turns: int = 0
+    agent_mode: str = "mcp"
     episodes_file: Path = DEFAULT_EPISODES
     run_store: RunStore | None = None
     on_episode_begin: Callable[[dict[str, Any]], None] | None = None
@@ -577,7 +579,7 @@ class OpenNavBatchRunner:
             reasoning_effort=self.reasoning_effort,
             cwd=str(Path.cwd()),
             mcp_servers=[McpServerSpec(name="vlnce", url=self.mcp_url)],
-            system_prompt=BASE_SYSTEM_PROMPT,
+            system_prompt=system_prompt_for_mode(BASE_SYSTEM_PROMPT, self.agent_mode),
             skills=skill_specs_for_paths(self.skill_paths()),
             lightweight=True,
         )

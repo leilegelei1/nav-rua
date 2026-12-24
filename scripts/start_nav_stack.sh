@@ -26,6 +26,12 @@ MAP_DEBUG_HOST="${NAV_ROBOT_MAP_DEBUG_HOST:-127.0.0.1}"
 MAP_DEBUG_PORT="${NAV_ROBOT_MAP_DEBUG_PORT:-8768}"
 # 1/true = allow async VLM keyframe enrichment; 0/false = hard disable.
 ENABLE_VLM_MEMORY="${NAV_ROBOT_ENABLE_VLM_MEMORY:-1}"
+# mcp = pure MCP tools only (default); coding = also expose bwrap Python kernel tools.
+AGENT_MODE="${NAV_ROBOT_AGENT_MODE:-mcp}"
+CODING_WORKSPACE_ROOT="${NAV_ROBOT_CODING_WORKSPACE_ROOT:-$STATE_DIR/coding_workspaces}"
+CODING_TIMEOUT_S="${NAV_ROBOT_CODING_TIMEOUT_S:-30}"
+CODING_MEMORY_MB="${NAV_ROBOT_CODING_MEMORY_MB:-1024}"
+CODING_IDLE_TTL_S="${NAV_ROBOT_CODING_IDLE_TTL_S:-600}"
 # mcp_vlnce needs Python >=3.11. Never use the VLNCE/py36 interpreter here.
 if [[ -n "${AGENT_PYTHON:-}" ]]; then
   :
@@ -81,6 +87,28 @@ case "${ENABLE_VLM_MEMORY,,}" in
   *) MCP_VLM_MEMORY_FLAG=(--enable-vlm-memory) ;;
 esac
 echo "[nav_stack] vlm-memory flag: ${MCP_VLM_MEMORY_FLAG[*]}"
+case "${AGENT_MODE,,}" in
+  mcp)
+    AGENT_MODE="mcp"
+    MCP_CODING_FLAGS=(--no-enable-coding)
+    ;;
+  coding)
+    AGENT_MODE="coding"
+    mkdir -p "$CODING_WORKSPACE_ROOT"
+    MCP_CODING_FLAGS=(
+      --enable-coding
+      --coding-workspace-root "$CODING_WORKSPACE_ROOT"
+      --coding-timeout-s "$CODING_TIMEOUT_S"
+      --coding-memory-mb "$CODING_MEMORY_MB"
+      --coding-idle-ttl-s "$CODING_IDLE_TTL_S"
+    )
+    ;;
+  *)
+    echo "[err] NAV_ROBOT_AGENT_MODE must be 'mcp' or 'coding'; got '$AGENT_MODE'" >&2
+    exit 1
+    ;;
+esac
+echo "[nav_stack] agent-mode: $AGENT_MODE"
 
 # --- VLNCE ---
 if curl -fsS "${VLNCE_URL%/}/health" >/dev/null 2>&1; then
@@ -132,6 +160,7 @@ else
     VLNCE_SERVER_URL="$VLNCE_URL" \
     NAV_ROBOT_MAP_ROOT="$MAP_ROOT" \
     NAV_ROBOT_ENABLE_VLM_MEMORY="$ENABLE_VLM_MEMORY" \
+    NAV_ROBOT_AGENT_MODE="$AGENT_MODE" \
     "$AGENT_PYTHON" -m mcp_vlnce \
       --transport streamable-http \
       --host "$MCP_HOST" \
@@ -141,6 +170,7 @@ else
       --debug-host "$MAP_DEBUG_HOST" \
       --debug-port "$MAP_DEBUG_PORT" \
       "${MCP_VLM_MEMORY_FLAG[@]}" \
+      "${MCP_CODING_FLAGS[@]}" \
     >"$LOG_DIR/mcp_vlnce.log" 2>&1 &
   echo $! >"$STATE_DIR/mcp_vlnce.pid"
   # MCP has no /health; wait for TCP
@@ -164,6 +194,7 @@ export VLNCE_SERVER_URL="$VLNCE_URL"
 export NAV_ROBOT_MCP_URL="http://$MCP_HOST:$MCP_PORT/mcp"
 export NAV_ROBOT_MAP_ROOT="$MAP_ROOT"
 export NAV_ROBOT_MAP_DEBUG_URL="http://$MAP_DEBUG_HOST:$MAP_DEBUG_PORT"
+export NAV_ROBOT_AGENT_MODE="$AGENT_MODE"
 EOF
 
 echo
