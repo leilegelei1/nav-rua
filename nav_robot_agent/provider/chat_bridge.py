@@ -38,15 +38,76 @@ def target_url(upstream_base_url: str, request_path: str) -> str:
     return f"{target}?{parsed.query}" if parsed.query else target
 
 
-def encode_request(request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+def prune_history_images(
+    messages: list[dict[str, Any]], max_images: int
+) -> list[dict[str, Any]]:
+    """Keep only the last ``max_images`` image_url parts; stub out older ones."""
+    if max_images <= 0:
+        return messages
+    total = 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            total += sum(
+                1
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "image_url"
+            )
+    to_drop = total - max_images
+    if to_drop <= 0:
+        return list(messages)
+    pruned: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            pruned.append(message)
+            continue
+        replaced = False
+        new_content: list[Any] = []
+        for part in content:
+            if (
+                to_drop > 0
+                and isinstance(part, dict)
+                and part.get("type") == "image_url"
+            ):
+                new_content.append(
+                    {"type": "text", "text": "[earlier observation image omitted]"}
+                )
+                to_drop -= 1
+                replaced = True
+            else:
+                new_content.append(part)
+        if replaced:
+            new_message = dict(message)
+            new_message["content"] = new_content
+            pruned.append(new_message)
+        else:
+            pruned.append(message)
+    return pruned
+
+
+def encode_request(
+    request: dict[str, Any],
+    *,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    hoist_tool_images: bool = True,
+    max_history_images: int | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Responses request body -> Chat Completions request body.
 
     Returns ``(chat_body, routes)``. ``routes`` maps flattened Chat tool names
     back to Responses ``(namespace, name)`` so Codex can dispatch MCP calls.
     """
     messages = coalesce_system_messages(
-        responses_messages(request.get("instructions"), request.get("input", []))
+        responses_messages(
+            request.get("instructions"),
+            request.get("input", []),
+            hoist_tool_images=hoist_tool_images,
+        )
     )
+    if max_history_images is not None and max_history_images > 0:
+        messages = prune_history_images(messages, int(max_history_images))
     flat_tools, routes = flatten_tools(request.get("tools") or [])
     tools: list[dict[str, Any]] = []
     for tool in flat_tools:
@@ -74,6 +135,14 @@ def encode_request(request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, d
             body[key] = request[key]
     if "tool_choice" in request:
         body["tool_choice"] = request["tool_choice"]
+    if enable_thinking is not None:
+        existing_ctk = request.get("chat_template_kwargs")
+        if not isinstance(existing_ctk, dict):
+            existing_ctk = {}
+        body["chat_template_kwargs"] = {**existing_ctk, "enable_thinking": bool(enable_thinking)}
+    eff = reasoning_effort or request.get("reasoning_effort")
+    if eff:
+        body["reasoning_effort"] = str(eff)
     return body, routes
 
 
@@ -456,7 +525,12 @@ def coalesce_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
     return [{"role": "system", "content": "\n\n".join(systems)}] + rest
 
 
-def responses_messages(instructions: Any, items: Any) -> list[dict[str, Any]]:
+def responses_messages(
+    instructions: Any,
+    items: Any,
+    *,
+    hoist_tool_images: bool = True,
+) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     pending_reasoning: list[str] = []
     assistant: dict[str, Any] | None = None
@@ -543,16 +617,60 @@ def responses_messages(instructions: Any, items: Any) -> list[dict[str, Any]]:
             continue
         elif kind in {"function_call_output", "custom_tool_call_output"}:
             flush_assistant()
-            call_id = item.get("call_id")
-            content = _content_parts(item.get("output"))
-            tool_message: dict[str, Any] = {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": content,
-            }
-            if isinstance(call_id, str) and call_names.get(call_id):
-                tool_message["name"] = call_names[call_id]
-            messages.append(tool_message)
+            if not hoist_tool_images:
+                call_id = item.get("call_id")
+                content = _content_parts(item.get("output"))
+                tool_message: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content,
+                }
+                if isinstance(call_id, str) and call_names.get(call_id):
+                    tool_message["name"] = call_names[call_id]
+                messages.append(tool_message)
+                index += 1
+                continue
+            hoisted_images: list[dict[str, Any]] = []
+            while index < len(items):
+                out_item = items[index]
+                if not isinstance(out_item, dict) or out_item.get("type") not in {
+                    "function_call_output",
+                    "custom_tool_call_output",
+                }:
+                    break
+                call_id = out_item.get("call_id")
+                output = out_item.get("output")
+                content = _tool_text(output)
+                if _has_image(output):
+                    for block in output:
+                        if (
+                            isinstance(block, dict)
+                            and block.get("type") in _IMAGE_TYPES
+                            and (part := _image_part(block))
+                        ):
+                            hoisted_images.append(part)
+                    if not content:
+                        content = "[image attached in following user message]"
+                tool_message = {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content,
+                }
+                if isinstance(call_id, str) and call_names.get(call_id):
+                    tool_message["name"] = call_names[call_id]
+                messages.append(tool_message)
+                index += 1
+            if hoisted_images:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Tool observation image(s):"},
+                            *hoisted_images,
+                        ],
+                    }
+                )
+            continue
         else:
             logger.debug("Ignored unsupported Responses input item: %r", kind)
         index += 1
@@ -576,8 +694,24 @@ def _has_image(value: Any) -> bool:
     )
 
 
+def _tool_text(value: Any) -> str:
+    if isinstance(value, list):
+        return "\n".join(
+            str(block.get("text") or "")
+            for block in value
+            if isinstance(block, dict)
+            and block.get("type") not in _IMAGE_TYPES
+            and str(block.get("text") or "")
+        )
+    return _text(value)
+
+
 def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
-    url = block.get("image_url") or block.get("url")
+    nested = block.get("image_url")
+    url = nested or block.get("url")
+    detail = block.get("detail")
+    if isinstance(nested, dict):
+        detail = detail or nested.get("detail")
     if isinstance(url, dict):
         url = url.get("url")
     if not isinstance(url, str) or not url:
@@ -586,7 +720,10 @@ def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(data, str) or not data:
             return None
         url = f"data:{mime};base64,{data}"
-    return {"type": "image_url", "image_url": {"url": url}}
+    image_url: dict[str, Any] = {"url": url}
+    if isinstance(detail, str) and detail:
+        image_url["detail"] = detail
+    return {"type": "image_url", "image_url": image_url}
 
 
 def _content_parts(value: Any) -> Any:

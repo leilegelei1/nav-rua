@@ -35,6 +35,8 @@ Before **any** movement tool (`execute_action`, `execute_actions`,
    current=1
    ```
 4. If no Plan has been written yet this episode → **do not move**. Sense / map only.
+5. **After writing the Plan, immediately call the first observation/grounding/movement
+   tool in the same turn** — do not end turn 1 with text only.
 
 Keep the Plan checklist in later turns. Visible landmarks do **not** replace writing the Plan.
 
@@ -66,6 +68,38 @@ Rules:
      `instruction_match.matches=true`. `recent_turn=left` means yaw increased;
      `recent_turn=right` means yaw decreased. If the latest turn went the opposite
      way, correct with `face_yaw(turn=...)` / `TURN_*` before advancing.
+     Once the robot is already visibly inside the destination room, relax redundant
+     `get_pose_history` turn loops — do not emit artificial extra turns just to make
+     `instruction_match.matches=true`.
+   - **Near-accessible-corner stop (final subgoal):** when the last subgoal is to stop
+     at/by a room corner, bed, counter, or landmark, once you are standing inside that
+     destination room with the target clearly visible adjacent/ahead (~1-2 m), STOP at
+     the near accessible side — do **not** walk past or behind large furniture (beds,
+     sofas, tables, islands) trying to touch a far corner.
+   - **Final-hop overshoot guard:** when the current subgoal is the FINAL subgoal and
+     asks to stop/wait at a doorway, threshold, corner, or beside an object, do **not**
+     take a single deep jump (>2 m) past the doorway or behind furniture — either use
+     short `MOVE_FORWARD` (2–4 steps) or pass `max_distance_m=1.5` to
+     `navigate_to_image_point` (click near the doorway threshold / near accessible
+     floor, not deep inside the next room).
+   - **Dual-evidence endpoint check:** when the final instruction names a small
+     wall-mounted object (e.g. thermostat, switch, panel, sign) next to a room or
+     doorway, do **not** call `STOP` while facing only a wall / small white box —
+     first confirm the named adjacent room / doorway interior itself is clearly
+     visible and right beside you.
+   - **Stair/railing discrete switch:** near stairs, railings, newel posts, or tight
+     thresholds, after 1 `hit_vertical_surface` or `hit_occupied_cell` pick failure,
+     prefer short discrete `TURN_LEFT`/`TURN_RIGHT` + `MOVE_FORWARD` (2–4 steps) to
+     clear it instead of repeatedly clicking nearby pixels.
+   - **Ordered final-check & STOP-gate:** before calling `STOP`, verify EVERY clause
+     and modifier (`first`/`second`, `leftmost`/`rightmost`, `walk past`, `across`,
+     `inside`) against your observed trajectory — never stop at the first look-alike
+     sink/staircase/doorway/bathroom, and never call `STOP` while noting an unresolved
+     clause. If `execute_action('STOP')` returns `stop_deferred: true`, genuinely inspect
+     the current RGB against every clause before calling `STOP` a second time.
+   - **No blind tail forward:** once you reach the target doorway/corner/threshold on
+     the final subgoal, do **not** add extra blind `MOVE_FORWARD` steps beyond
+     clearing the threshold.
    - enter/through doorway → crossed threshold (inside/beyond opening), not only facing the door
    - **into / enter / walk into room-or-area (kitchen, bedroom, closet, …)** → you are
      **inside that area’s floor**, with its fixtures around you — not merely beside it in
@@ -102,8 +136,17 @@ Rules:
   - After `face_yaw`, check `turned`: `left` means yaw increased, `right` means
     yaw decreased. If that disagrees with the instruction turn, correct before
     moving forward.
-- Image points use **Qwen4 / Qwen3‑VL style normalized coords in [0, 1000]**
-  (origin = image top-left; x right, y down). Not raw pixels. Not Qwen2.5‑VL absolute pixels.
+- Image points use **model-agnostic [0, 1000] normalized image coordinates**
+  (origin = image top-left; x right, y down). Not raw pixels.
+- At multi-way room intersections / uncertain junctions, prefer **one** `scan_in_place`
+  over repeated separate `face_yaw` calls so you see all doorways in a single pass.
+- When calling `scan_in_place`, prefer `views=4, restore_yaw=False`, then call
+  `face_yaw(yaw_deg=...)` directly to the chosen view (saves wasted turns and images).
+- `face_yaw` already returns the latest RGB view — do **not** call a redundant
+  `get_observation` immediately after `face_yaw` unless you specifically need the
+  occupancy map.
+- During VLN, inspect visible/nearby doorways along the current room or corridor
+  before `get_frontiers` + long `follow_path` (>12 waypoints) exploration detours.
 
 ## Gate 2 — Ground then navigate (mandatory for image-point moves)
 
@@ -114,7 +157,7 @@ When you will use `navigate_to_image_point`, do **two steps in the same turn**:
 
 Look at the latest `get_observation` **RGB** (first image; second image is the
 occupancy/GVD map for topology only — do not ground on it). Emit **exactly one**
-Qwen-style JSON point target (integer coords preferred):
+normalized-coordinate JSON point target in [0, 1000] (integer coords preferred):
 
 ```
 Grounding: [{"point_2d": [x, y], "label": "<short floor target>"}]
@@ -127,7 +170,17 @@ Rules for the point:
      the sofa↔island living aisle and **not** the bright hallway past the kitchen.
    - through doorway → sill / floor through the opening.
    - down corridor (only if that is the current subgoal) → corridor floor ahead.
-3. Prefer lower/mid image: `y`≈450–850 so depth hits floor.
+3. **Anti-blind-click (hard):**
+   - Before emitting `[x, y]`, visually verify that exact pixel lands on **open,
+     unobstructed walkable floor** — NOT chair seat/backrest, step/riser,
+     counter/bar wall, island/table, sofa, wall, or ceiling.
+   - Do **NOT** default to image center `x=500` or rounded multiples of 50
+     (e.g. `[500, 850]`, `[500, 800]`, `[450, 600]`); place the point on the
+     actual visible corridor/floor path toward the subgoal.
+   - If `navigate_to_image_point` returns `pick_not_on_traversable_floor`, inspect
+     the returned `point_y` / `occ_label` / `ground_diagnosis` and move the next
+     click clearly onto open floor away from the failed pixel rather than
+     repeating a similar rounded coordinate.
 4. Optional legacy mark form is OK only if you immediately map it the same way:
    `<|object_ref_start|>...<|object_ref_end|><|box_start|>(x,y)<|box_end|>`
    Prefer the JSON `point_2d` form.
@@ -144,9 +197,12 @@ navigate_to_image_point(u=<point_2d[0]>, v=<point_2d[1]>, follow=true)
 point between Grounding and the tool call. Do **not** skip Step A.
 
 If the tool returns `pick_not_on_traversable_floor` / `reachable=false`:
-re-observe or tiny turn, **re-ground** a clearer floor pixel (new Grounding line),
-then call again — do **not** silently fall back to the adjacent hallway/aisle when
-the subgoal is *into* an area. If this is the first failure, one re-ground is OK.
+inspect the returned `point_y` / `occ_label` / `ground_diagnosis` and move the
+next click clearly onto open floor away from the failed pixel (do not repeat a
+similar rounded coordinate); re-observe or tiny turn, **re-ground** a clearer
+floor pixel (new Grounding line), then call again — do **not** silently fall back
+to the adjacent hallway/aisle when the subgoal is *into* an area. If this is the
+first failure, one re-ground is OK.
 
 ## Local mode — consecutive planning failures
 

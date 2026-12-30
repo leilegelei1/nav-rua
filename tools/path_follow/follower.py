@@ -50,7 +50,7 @@ class PathFollowConfig:
     @classmethod
     def for_vln(cls) -> "PathFollowConfig":
         """VLN / image-nav follow on smoother A* polylines."""
-        return cls(lookahead_m=1.25)
+        return cls(lookahead_m=0.80, yaw_tolerance_deg=9.0)
 
 
 @dataclass
@@ -118,6 +118,19 @@ class PathFollower:
     @staticmethod
     def dist_to(pose: PoseXZYaw, xz: tuple[float, float]) -> float:
         return math.hypot(xz[0] - pose.x, xz[1] - pose.z)
+
+    def remaining_path_len(self, pose: PoseXZYaw) -> float | None:
+        """Approx. remaining polyline length from ``pose`` (respects A* detours)."""
+        wps = self.state.waypoints
+        if self.state.done or not wps:
+            return None
+        idx = min(self.state.index, len(wps) - 1)
+        total = math.hypot(wps[idx][0] - pose.x, wps[idx][1] - pose.z)
+        for j in range(idx, len(wps) - 1):
+            total += math.hypot(
+                wps[j + 1][0] - wps[j][0], wps[j + 1][1] - wps[j][1]
+            )
+        return total
 
     def next_action(self, pose: PoseXZYaw) -> str | None:
         """Return one discrete action toward the current waypoint, or None if done."""
@@ -270,7 +283,7 @@ class PathFollower:
         stuck_forwards = 0
         turn_only = 0
         no_progress = 0
-        best_goal_dist: float | None = None
+        best_remaining_len: float | None = None
         t_follow0 = time.perf_counter()
         step_ms: list[float] = []
 
@@ -357,19 +370,24 @@ class PathFollower:
                     stopped = "turn_stuck"
                     break
 
-            # Progress toward final goal — catches TURN↔MOVE oscillation.
-            goal_xz = self.state.goal
+            # Progress along the remaining polyline (not straight-line to goal),
+            # so curving around an obstacle does not falsely trip no_progress.
             check_pose = pose_after if pose_after is not None else pose
-            if stop_on_block and goal_xz is not None and check_pose is not None:
-                d_goal = self.dist_to(check_pose, goal_xz)
-                if best_goal_dist is None or d_goal < best_goal_dist - self.config.no_progress_eps_m:
-                    best_goal_dist = d_goal
-                    no_progress = 0
-                else:
-                    no_progress += 1
-                    if no_progress >= self.config.max_no_progress_steps:
-                        stopped = "no_progress"
-                        break
+            if stop_on_block and check_pose is not None:
+                rem_len = self.remaining_path_len(check_pose)
+                if rem_len is not None:
+                    if (
+                        best_remaining_len is None
+                        or rem_len
+                        < best_remaining_len - self.config.no_progress_eps_m
+                    ):
+                        best_remaining_len = rem_len
+                        no_progress = 0
+                    else:
+                        no_progress += 1
+                        if no_progress >= self.config.max_no_progress_steps:
+                            stopped = "no_progress"
+                            break
 
             if step_pause_s > 0:
                 time.sleep(step_pause_s)

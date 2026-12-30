@@ -18,8 +18,11 @@ import httpx
 from nav_robot_agent.agents.codex import CodexAgent, McpServerSpec
 from nav_robot_agent.agents.codex.vln_prompt import (
     BASE_SYSTEM_PROMPT,
+    OMNI_SYSTEM_PROMPT,
     VLN_INSTRUCTION_NAV_SKILL,
+    build_vln_omni_prompt,
     build_vln_user_prompt,
+    prompt_style_from_env,
     skill_specs_for_paths,
     system_prompt_for_mode,
 )
@@ -197,6 +200,7 @@ class OpenNavBatchRunner:
     timeout_s: float = 600.0
     reasoning_effort: str = "low"
     max_turns: int = 0
+    max_continuations: int = 3
     agent_mode: str = "mcp"
     episodes_file: Path = DEFAULT_EPISODES
     run_store: RunStore | None = None
@@ -273,7 +277,18 @@ class OpenNavBatchRunner:
     def load_episodes(self) -> list[dict[str, Any]]:
         return load_opennav_episodes(self.episodes_file)
 
+    def _use_omni_prompt(self) -> bool:
+        if type(self).build_prompt is not OpenNavBatchRunner.build_prompt:
+            return False
+        return prompt_style_from_env() == "omni"
+
+    def system_prompt(self) -> str:
+        base = OMNI_SYSTEM_PROMPT if self._use_omni_prompt() else BASE_SYSTEM_PROMPT
+        return system_prompt_for_mode(base, self.agent_mode)
+
     def skill_paths(self) -> tuple[Any, ...]:
+        if self._use_omni_prompt():
+            return ()
         return (VLN_INSTRUCTION_NAV_SKILL,)
 
     def build_prompt(
@@ -283,23 +298,32 @@ class OpenNavBatchRunner:
         map_scene_id: str | None,
         ep: dict[str, Any],
     ) -> str:
-        prompt = build_vln_user_prompt(instruction).replace(
-            "ensure_mapping(map_scene_id) 一次；",
-            "ensure_mapping(map_scene_id, force_new=True) 一次（本局必须清空并新建地图）；",
-        )
+        if self._use_omni_prompt():
+            prompt = build_vln_omni_prompt(instruction)
+        else:
+            prompt = build_vln_user_prompt(instruction).replace(
+                "ensure_mapping(map_scene_id) 一次；",
+                "ensure_mapping(map_scene_id, force_new=True) 一次（本局必须清空并新建地图）；",
+            )
         prompt += (
             f"\n\n[context] episode_id={episode_id}; "
             f"scene_id={map_scene_id} (use this scene_id for map tools)."
         )
         return prompt
 
-    def start(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+    def start(
+        self, *, timeout_s: float | None = None, limit: int | None = None
+    ) -> dict[str, Any]:
         with self._lock:
             if self._running:
                 raise RuntimeError(f"{self.task_label} batch already running")
             if timeout_s is not None:
                 self.timeout_s = float(timeout_s)
             self._episodes = self.load_episodes()
+            limit_applied: int | None = None
+            if limit is not None and int(limit) > 0:
+                limit_applied = int(limit)
+                self._episodes = self._episodes[:limit_applied]
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             self._run_root = Path(self.output_dir) / self.output_subdir / f"eval_{stamp}"
             self._run_root.mkdir(parents=True, exist_ok=True)
@@ -328,6 +352,7 @@ class OpenNavBatchRunner:
                         "task": self.task_label,
                         "episodes_file": str(self.episodes_file),
                         "clear_maps": self.maps_clear_policy(),
+                        **({"limit": limit_applied} if limit_applied is not None else {}),
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -579,9 +604,10 @@ class OpenNavBatchRunner:
             reasoning_effort=self.reasoning_effort,
             cwd=str(Path.cwd()),
             mcp_servers=[McpServerSpec(name="vlnce", url=self.mcp_url)],
-            system_prompt=system_prompt_for_mode(BASE_SYSTEM_PROMPT, self.agent_mode),
+            system_prompt=self.system_prompt(),
             skills=skill_specs_for_paths(self.skill_paths()),
             lightweight=True,
+            max_continuations=self.max_continuations,
         )
         with self._lock:
             self._agent = agent

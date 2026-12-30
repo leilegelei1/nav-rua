@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -23,6 +24,67 @@ from nav_robot_agent.provider.chat_bridge import (
 
 logger = logging.getLogger(__name__)
 
+_TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
+
+_TOOL_CALL_INTENT_MARKERS = (
+    "i'll",
+    "i’ll",
+    "i am going to",
+    "i'm going to",
+    "i’m going to",
+    "let me",
+    "i will",
+    "retrieve",
+    "fetch",
+    "gathering",
+    "initialize",
+    "inspect",
+)
+
+
+def _should_retry_missing_tool_call(
+    chat_body: dict[str, Any],
+    chat_json: dict[str, Any],
+    responses_json: dict[str, Any],
+) -> bool:
+    if not (isinstance(chat_body.get("tools"), list) and chat_body["tools"]):
+        return False
+    if chat_body.get("tool_choice") == "required":
+        return False
+    ch0 = (chat_json.get("choices") or [{}])[0]
+    m0 = ch0.get("message") or {}
+    if ch0.get("finish_reason") != "stop":
+        return False
+    if m0.get("tool_calls"):
+        return False
+    out_items = responses_json.get("output") or []
+    if any(item.get("type") == "function_call" for item in out_items):
+        return False
+    if not any(item.get("type") == "message" for item in out_items):
+        return True
+    messages = chat_body.get("messages") or []
+    for msg in messages:
+        if msg.get("role") != "tool":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            norm = content.replace('\\"', '"')
+            if '"done":true' in norm or '"done": true' in norm:
+                return False
+    if len(messages) <= 10:
+        return True
+    text = m0.get("content")
+    if isinstance(text, list):
+        text = " ".join(
+            str(part.get("text") or "")
+            for part in text
+            if isinstance(part, dict)
+        )
+    if not isinstance(text, str):
+        text = ""
+    lowered = text.lower()
+    return any(marker in lowered for marker in _TOOL_CALL_INTENT_MARKERS)
+
 
 class ProviderGateway:
     """Expose /v1/responses locally and forward as /chat/completions upstream."""
@@ -36,6 +98,10 @@ class ProviderGateway:
         port: int = 0,
         timeout_s: float = 600.0,
         tool_call_format: str = "auto",
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        hoist_tool_images: bool = True,
+        max_history_images: int | None = None,
         metrics_path: Path | None = None,
         request_guard: Callable[[], bool] | None = None,
     ) -> None:
@@ -44,6 +110,10 @@ class ProviderGateway:
         self.host = host
         self.timeout_s = timeout_s
         self.tool_call_format = tool_call_format
+        self.enable_thinking = enable_thinking
+        self.reasoning_effort = reasoning_effort
+        self.hoist_tool_images = hoist_tool_images
+        self.max_history_images = max_history_images
         self._metrics_path = metrics_path
         self.request_guard = request_guard
         self._metrics_lock = threading.Lock()
@@ -182,7 +252,32 @@ class ProviderGateway:
         want_stream = bool(payload.get("stream"))
         # Upstream Chat Completions is fetched non-streaming, then optionally
         # synthesized into Responses SSE (Codex requires response.completed).
-        chat_body, routes = encode_request(payload)
+        chat_body, routes = encode_request(
+            payload,
+            enable_thinking=self.enable_thinking,
+            reasoning_effort=self.reasoning_effort,
+            hoist_tool_images=self.hoist_tool_images,
+            max_history_images=self.max_history_images,
+        )
+        filter_codex_builtins = (
+            os.environ.get("NAV_ROBOT_FILTER_CODEX_BUILTINS", "0").strip().lower()
+            in _TRUE_ENV_VALUES
+        )
+        retry_empty_tc = (
+            os.environ.get("NAV_ROBOT_RETRY_EMPTY_TC", "1").strip().lower()
+            in _TRUE_ENV_VALUES
+        )
+        env_temp = os.environ.get("NAV_ROBOT_TEMPERATURE", "").strip()
+        if env_temp:
+            chat_body["temperature"] = float(env_temp)
+        if filter_codex_builtins and isinstance(chat_body.get("tools"), list):
+            kept_tools = [
+                t
+                for t in chat_body["tools"]
+                if str((t.get("function") or {}).get("name") or "").startswith("mcp__")
+            ]
+            if kept_tools:
+                chat_body["tools"] = kept_tools
         if self.request_guard is not None and not self.request_guard():
             return Response(
                 content=json.dumps({"error": {"message": "model call limit reached", "type": "model_call_limit"}}).encode(),
@@ -242,6 +337,15 @@ class ProviderGateway:
                 routes=routes,
                 tool_call_format=self.tool_call_format,
             )
+            dump_path = os.environ.get("NAV_ROBOT_DUMP_BODY")
+            if dump_path and len(chat_body.get("messages", [])) == 5:
+                Path(dump_path).write_text(
+                    json.dumps(
+                        {"chat_body": chat_body, "choice": (chat_json.get("choices") or [{}])[0], "usage": chat_json.get("usage")},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
         except Exception as exc:  # noqa: BLE001
             self._record_metrics(
                 payload,
@@ -263,6 +367,49 @@ class ProviderGateway:
                 status_code=502,
                 media_type="application/json",
             )
+        if (
+            filter_codex_builtins
+            and retry_empty_tc
+            and _should_retry_missing_tool_call(chat_body, chat_json, responses_json)
+        ):
+            logger.warning(
+                "retrying missing tool_calls with tool_choice=required (n_msgs=%d)",
+                len(chat_body.get("messages", [])),
+            )
+            retry_body = {**chat_body, "tool_choice": "required"}
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout_s) as retry_client:
+                    retry_upstream = await retry_client.post(url, json=retry_body, headers=headers)
+                if retry_upstream.status_code == 200:
+                    retry_chat_json = retry_upstream.json()
+                    retry_responses_json = decode_response(
+                        retry_chat_json,
+                        routes=routes,
+                        tool_call_format=self.tool_call_format,
+                    )
+                    if any(
+                        item.get("type") == "function_call"
+                        for item in (retry_responses_json.get("output") or [])
+                    ):
+                        chat_json = retry_chat_json
+                        responses_json = retry_responses_json
+                        chat_body = retry_body
+                    else:
+                        logger.warning(
+                            "retry with tool_choice=required returned no function_call; "
+                            "keeping original response"
+                        )
+                else:
+                    logger.warning(
+                        "retry with tool_choice=required failed with HTTP %s; "
+                        "keeping original response",
+                        retry_upstream.status_code,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "retry with tool_choice=required failed: %s; keeping original response",
+                    exc,
+                )
         self._record_metrics(
             payload,
             chat_body,

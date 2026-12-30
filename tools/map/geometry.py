@@ -75,9 +75,10 @@ def validate_ground_nav_point(
     occ: OccupancyGrid | None,
     image_v: float,
     image_height: int,
-    y_min: float = -0.35,
+    y_min: float = -1.50,
     y_max: float = 0.55,
     min_v_ratio: float = 0.28,
+    agent_y: float = 0.0,
 ) -> dict[str, Any]:
     """Reject wall / furniture / ceiling clicks; require near-floor traversable cell."""
     reasons: list[str] = []
@@ -88,10 +89,12 @@ def validate_ground_nav_point(
             f"pixel too high in image (v_ratio={v_ratio:.2f}<{min_v_ratio}); "
             "click lower on open floor"
         )
-    if not (float(y_min) <= float(point_y) <= float(y_max)):
+    y_min_eff = float(agent_y) + float(y_min)
+    y_max_eff = float(agent_y) + float(y_max)
+    if not (y_min_eff <= float(point_y) <= y_max_eff):
         reasons.append(
             f"3D point y={float(point_y):.2f} not near floor "
-            f"[{y_min},{y_max}]; likely wall/object/ceiling"
+            f"[{y_min_eff},{y_max_eff}]; likely wall/object/ceiling"
         )
 
     cell = None
@@ -126,6 +129,8 @@ def validate_ground_nav_point(
         "valid": ok,
         "reasons": reasons,
         "point_y": float(point_y),
+        "agent_y": float(agent_y),
+        "rel_y": float(point_y) - float(agent_y),
         "v_ratio": float(v_ratio),
         "occ_label": occ_label,
         "cell": cell,
@@ -284,7 +289,7 @@ def point3d_from_observation(
     p_agent = np.array([x_c, y_c + sh, z_c], dtype=np.float64)
     yaw = math.radians(float(pose.yaw_deg))
     R = Rotation.from_euler("y", yaw).as_matrix()
-    t = np.array([float(pose.x), 0.0, float(pose.z)], dtype=np.float64)
+    t = np.array([float(pose.x), float(pose.y), float(pose.z)], dtype=np.float64)
     p_map = (R @ p_agent) + t
 
     goal_x = float(p_map[0])

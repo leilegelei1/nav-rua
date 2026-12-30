@@ -167,7 +167,14 @@ nav-robot-agent agent-server \
 | `VLNCE_PYTHON` | 可运行 Habitat-Sim 的 Python |
 | `AGENT_PYTHON` | 启动 MCP 的 Python ≥ 3.11 解释器 |
 | `NAV_ROBOT_TOOL_CALL_FORMAT` | `auto` / `openai` / `qwen_xml` |
+| `NAV_ROBOT_AGENT_MODE` | `mcp`（纯 MCP，默认）/ `coding`（启用常驻 `bwrap` Python MCP 工具） |
+| `NAV_ROBOT_CODING_WORKSPACE_ROOT` | Coding 模式沙箱 `/workspace` 宿主机根目录，默认 `.nav_stack/coding_workspaces` |
+| `NAV_ROBOT_CODING_TIMEOUT_S` | Coding 模式单次 `run_python` 默认超时（秒），默认 `30` |
+| `NAV_ROBOT_CODING_MEMORY_MB` | Coding 模式沙箱内存上限（`RLIMIT_AS`，MB），默认 `1024` |
+| `NAV_ROBOT_CODING_IDLE_TTL_S` | Coding 模式常驻 kernel 空闲回收时间（秒），默认 `600` |
 | `VLNCE_DUMP_ROOT` | 仿真 dump 目录，默认 `vlnce_dumps` |
+
+> 说明：Coding 模式使用 `bwrap --unshare-all --clearenv` 隔离网络和环境变量，沙箱内启动的 HTTP 服务（如 `localhost:8080`）无法从宿主机浏览器直接访问；生成的文件位于 `.nav_stack/coding_workspaces/<session_id>/`。若在 Docker 内使用 Coding 模式，容器默认可能禁止嵌套 user namespace。
 
 地图位于 `maps/<map_scene_id>/map_memory.db`。每次运行写入 `runs/run_*/result.json` 和 `trajectory.jsonl`。
 

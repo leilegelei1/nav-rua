@@ -4,6 +4,16 @@
 
 An indoor navigation research stack built on a **Codex Agent**, **MCP**, and **vision-language models**. The agent selects a skill from user intent, then calls observation, action, mapping, and planning tools through MCP. The Habitat-Sim / VLN-CE simulator supports language-guided navigation, autonomous mapping, and object search with or without a saved scene map.
 
+> [!NOTE]
+> **Omnidirectional Camera Branch (`omni-1214`)**  
+> This branch uses an **omnidirectional (4×90° panoramic) camera** observation setup (`view_index` 0=front, 1=right, 2=back, 3=left) with lightweight ordered checklist prompting.
+>
+> Benchmark on **OpenNav-100** (`data/opennav_r2r_ce_100.json`, 100 episodes) with **`deepseek-v4.1-flash-1214`**:
+>
+> | Model | Episodes | SR | OSR | SPL | NE |
+> | --- | :---: | :---: | :---: | :---: | :---: |
+> | `deepseek-v4.1-flash-1214` | 100 | **77.0%** (77/100) | **83.0%** (83/100) | **58.21%** | **2.20 m** |
+
 ## Approach
 
 Decision making, robot capabilities, and simulation are separated:
@@ -144,6 +154,30 @@ Open `http://127.0.0.1:8765`, enter an episode ID, confirm it, then send command
 ```bash
 ./scripts/stop_nav_stack.sh
 ```
+
+### Pure MCP vs Coding Mode
+
+By default the agent runs in **pure MCP mode** (`NAV_ROBOT_AGENT_MODE=mcp`), with Codex `lightweight=True` and no coding tools registered.
+
+To enable multi-turn Python coding without exposing the host shell, switch to **coding mode** (`NAV_ROBOT_AGENT_MODE=coding`). `mcp_vlnce` then registers three MCP tools backed by a persistent per-session `bubblewrap` (`bwrap`) Python kernel (`run_python`, `reset_python`, `list_workspace_files`):
+
+```bash
+export NAV_ROBOT_AGENT_MODE=coding
+# Optional limits / workspace path:
+# export NAV_ROBOT_CODING_WORKSPACE_ROOT="$PWD/.nav_stack/coding_workspaces"
+# export NAV_ROBOT_CODING_TIMEOUT_S=30
+# export NAV_ROBOT_CODING_MEMORY_MB=1024
+# export NAV_ROBOT_CODING_IDLE_TTL_S=600
+
+./scripts/start_nav_stack.sh
+source .nav_stack/env.sh
+nav-robot-agent agent-server \
+  --model "$NAV_ROBOT_MODEL" \
+  --provider-url "$NAV_ROBOT_PROVIDER_URL" \
+  --agent-mode "$NAV_ROBOT_AGENT_MODE"
+```
+
+Memory variables and `/workspace` files persist across turns within each `session_id`. Because `bwrap` runs with `--unshare-all` and `--clearenv`, the sandbox has **no network access** and cannot expose ports (e.g., `localhost:8080`) to the host browser; generated files are readable on the host under `.nav_stack/coding_workspaces/<session_id>/`.
 
 ### Google Colab
 

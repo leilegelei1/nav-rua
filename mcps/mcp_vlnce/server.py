@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import logging
 import math
@@ -32,6 +33,87 @@ _memory = KeyframeMemory(max_frames=int(os.environ.get("VLNCE_MEM_MAX_FRAMES", "
 _origin: StartFrame | None = None
 _origin_episode_id: str | None = None
 _last_step: int | None = None
+_STOP_GATE_KEY: str | None = None
+_STOP_GATE_STEPS: int | None = None
+_STOP_GATE_CONFIRMED: bool = False
+
+_STOP_DEFER_RESPONSE: dict[str, Any] = {
+    "success": False,
+    "stop_deferred": True,
+    "requires_confirmation": True,
+    "message": (
+        "STOP deferred once for final instruction verification (no STOP executed). "
+        "Re-check EVERY clause of the instruction against your current RGB view and "
+        "recent path — especially modifiers like walk past, leftmost/rightmost, "
+        "first/second, through the doorway, and next to X. Confirm the named "
+        "destination room/doorway itself is clearly visible (not just a wall panel "
+        "or the first look-alike landmark). If ALL clauses are genuinely satisfied, "
+        "call execute_action('STOP') again to stop now; otherwise continue navigating."
+    ),
+}
+
+
+def _stop_gate_enabled() -> bool:
+    return (
+        os.environ.get("NAV_ROBOT_STOP_GATE", "0").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
+def _reset_stop_gate() -> None:
+    global _STOP_GATE_KEY, _STOP_GATE_STEPS, _STOP_GATE_CONFIRMED
+    _STOP_GATE_KEY = None
+    _STOP_GATE_STEPS = None
+    _STOP_GATE_CONFIRMED = False
+
+
+def _should_defer_stop(episode_key: str, steps: int) -> bool:
+    """Defer the first STOP of an episode once; allow the confirming STOP."""
+    global _STOP_GATE_KEY, _STOP_GATE_STEPS, _STOP_GATE_CONFIRMED
+    if not _stop_gate_enabled():
+        return False
+    changed = episode_key != _STOP_GATE_KEY
+    rewound = _STOP_GATE_STEPS is not None and steps < _STOP_GATE_STEPS
+    if changed or rewound:
+        _STOP_GATE_CONFIRMED = False
+    _STOP_GATE_KEY = episode_key
+    _STOP_GATE_STEPS = steps
+    if not _STOP_GATE_CONFIRMED:
+        _STOP_GATE_CONFIRMED = True
+        return True
+    return False
+
+
+def _episode_key(payload: dict[str, Any]) -> str:
+    return (
+        f"{payload.get('map_scene_id') or payload.get('scene_id') or ''}:"
+        f"{payload.get('episode_id') or ''}"
+    )
+
+
+def _deferred_stop_content(payload: dict[str, Any]):
+    if payload.get("rgb_base64"):
+        return _image_and_meta(payload, _STOP_DEFER_RESPONSE)
+    return ok_json(dict(_STOP_DEFER_RESPONSE))
+
+
+def _with_stop_defer_meta(content: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for item in content:
+        if isinstance(item, TextContent):
+            try:
+                meta = json.loads(item.text)
+            except Exception:  # noqa: BLE001
+                meta = None
+            if isinstance(meta, dict):
+                meta["stop_deferred"] = True
+                meta["stop_defer_message"] = _STOP_DEFER_RESPONSE["message"]
+                item = TextContent(
+                    type="text",
+                    text=json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+                )
+        out.append(item)
+    return out
 
 
 def _client_or_raise() -> VlnceClient:
@@ -140,23 +222,77 @@ def _map_occ_png_for_observation(
     return session.render_debug_occ_png(pose=pose, title=label)
 
 
+def _panoramic_enabled() -> bool:
+    return (
+        os.environ.get("NAV_ROBOT_PANORAMIC", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+
+
+def _include_map_image() -> bool:
+    return (
+        os.environ.get("NAV_ROBOT_INCLUDE_MAP_IMAGE", "1").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+
+
 def _image_and_meta(
     payload: dict[str, Any],
     extra: dict[str, Any] | None = None,
     *,
     include_map: bool = True,
 ):
-    jpeg = decode_rgb_jpeg(payload)
     meta = _pose_meta(payload)
     if extra:
         meta.update(extra)
-    content: list[Any] = [Image(data=jpeg, format="jpeg")]
-    if include_map:
+    content: list[Any] = []
+    image_order: list[str] = []
+    views = payload.get("views")
+    if _panoramic_enabled() and isinstance(views, list) and len(views) >= 2:
+        sorted_views = sorted(views, key=lambda v: int(v.get("view_index", 0)))
+        front = next(
+            (v for v in sorted_views if int(v.get("view_index", 0)) == 0),
+            sorted_views[0],
+        )
+        front_jpeg = base64.b64decode(front["rgb_base64"])
+        jpeg: bytes | None = front_jpeg
+        for view in sorted_views:
+            idx = int(view.get("view_index", 0))
+            view_jpeg = (
+                front_jpeg
+                if view is front
+                else base64.b64decode(view["rgb_base64"])
+            )
+            content.append(Image(data=view_jpeg, format="jpeg"))
+            image_order.append(
+                f"{view.get('name', 'v' + str(idx))}(view_index={idx})"
+            )
+        meta["panoramic"] = True
+        meta["views"] = [
+            {
+                "view_index": int(v.get("view_index", 0)),
+                "name": v.get("name", ""),
+                "yaw_offset_deg": float(v.get("yaw_offset_deg", 0.0)),
+            }
+            for v in sorted_views
+        ]
+        meta["image_order"] = image_order
+        meta["panoramic_hint"] = (
+            "Images are 4x90 deg views at the same pose. Pass view_index "
+            "(0=front, 1=right, 2=back, 3=left) and norm1000 (u,v) into "
+            "navigate_to_image_point."
+        )
+    else:
+        jpeg = decode_rgb_jpeg(payload)
+        content.append(Image(data=jpeg, format="jpeg"))
+        image_order.append("rgb")
+    if include_map and _include_map_image():
         map_png = _map_occ_png_for_observation(payload, rgb_jpeg=jpeg)
         if map_png:
             content.append(Image(data=map_png, format="png"))
+            image_order.append("occupancy_map")
             meta["map_image"] = "occupancy_debug"
-            meta["image_order"] = ["rgb", "occupancy_map"]
+            meta["image_order"] = image_order
             meta["map_hint"] = (
                 "Second image is the online occupancy/GVD map (same as the lab "
                 "debug view): free=white, occupied=black, unknown=gray, robot=cyan "
@@ -410,6 +546,12 @@ def execute_action(action: str, steps: int = 1):
         _guard_not_following()
         n = max(1, min(int(steps), 20))
         act = action.strip().upper()
+        if act == "STOP" and _stop_gate_enabled():
+            client = _client_or_raise()
+            payload = client.observation()
+            cur_steps = int(payload.get("steps", 0) or 0)
+            if _should_defer_stop(_episode_key(payload), cur_steps):
+                return _deferred_stop_content(payload)
         return _step_with_feedback([act] * n)
     except Exception as exc:  # noqa: BLE001
         logger.exception("execute_action failed")
@@ -430,6 +572,15 @@ def execute_actions(actions: list[str]):
             return _error_content("actions must be a non-empty list")
         if len(cleaned) > 20:
             return _error_content("at most 20 actions per call")
+        if "STOP" in cleaned and _stop_gate_enabled():
+            client = _client_or_raise()
+            payload = client.observation()
+            cur_steps = int(payload.get("steps", 0) or 0)
+            if _should_defer_stop(_episode_key(payload), cur_steps):
+                remaining = [a for a in cleaned if a != "STOP"]
+                if not remaining:
+                    return _deferred_stop_content(payload)
+                return _with_stop_defer_meta(_step_with_feedback(remaining))
         return _step_with_feedback(cleaned)
     except Exception as exc:  # noqa: BLE001
         logger.exception("execute_actions failed")
@@ -709,9 +860,15 @@ def navigate_to_image_point(
     follow: bool = True,
     update_map: bool = True,
     max_actions: int = 500,
+    max_distance_m: float | None = None,
+    view_index: int = 0,
 ) -> str:
     """Pick a traversable FLOOR point in the current RGB, unproject, plan, follow.
 
+    For 4x90 panoramic observations, pass ``view_index`` (0=front, 1=right,
+    2=back, 3=left) so ``(u,v)`` ground in that view; default 0 is the front RGB.
+    Pass ``max_distance_m=1.5`` on final doorway/corner/threshold approaches to
+    avoid overshooting; the followed waypoints are truncated by path distance.
     Always fuses the latest RGB-D (if update_map) and refreshes topology before planning.
     ``(u,v)`` are **VLM-native normalized grounding coords in [0, 1000]**
     (origin top-left, relative to the current RGB). MCP denormalizes to pixels with
@@ -738,6 +895,8 @@ def navigate_to_image_point(
                 follow=bool(follow),
                 update_map=bool(update_map),
                 max_actions=int(max_actions),
+                max_distance_m=(None if max_distance_m is None else float(max_distance_m)),
+                view_index=int(view_index),
             )
         )
     except Exception as exc:  # noqa: BLE001
@@ -944,12 +1103,14 @@ def follow_path(
 
 
 @mcp.tool()
-def scan_in_place(views: int = 4, restore_yaw: bool = True):
+def scan_in_place(views: int = 4, restore_yaw: bool = False):
     """Rotate in place, fuse the online map, and return RGB views for inspection.
 
-    Requires ``ensure_mapping``. Captures ``views`` headings covering about 360°,
-    then optionally restores the starting yaw. Use the returned images to check
-    whether a target object is visible before exploring further.
+    Requires ``ensure_mapping``. Captures ``views`` headings covering about 360°.
+    Default ``restore_yaw=False`` saves turning steps (call ``face_yaw`` to face a
+    chosen view); pass ``restore_yaw=True`` to turn back to the starting yaw. Use
+    the returned images to check whether a target object is visible before
+    exploring further.
     """
     try:
         payload = get_session().scan_in_place(
@@ -1185,6 +1346,78 @@ def get_point3d_from_kf(kf_id: int, u: float, v: float) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_point3d_from_kf failed")
         return ok_json({"success": False, "error": str(exc)})
+
+
+@mcp.tool()
+def navigate_to_keyframe_point(
+    kf_id: int,
+    u: float,
+    v: float,
+    follow: bool = True,
+    update_map: bool = False,
+    max_actions: int = 500,
+) -> str:
+    """Unproject an object pixel in a stored keyframe, plan, and follow to face it.
+
+    Designed for object-goal-mapped navigation without exposing low-level
+    ``plan_to_pose`` / ``follow_path``. ``(u,v)`` are [0,1000] normalized coords
+    on the keyframe RGB from ``get_kf_rgb``. Defaults to ``update_map=False``
+    to keep the loaded scene map clean, and aligns heading toward the object.
+    """
+    try:
+        return ok_json(
+            get_session().navigate_to_keyframe_point(
+                _client_or_raise(),
+                int(kf_id),
+                float(u),
+                float(v),
+                follow=bool(follow),
+                update_map=bool(update_map),
+                max_actions=int(max_actions),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("navigate_to_keyframe_point failed")
+        return ok_json(
+            {
+                "success": False,
+                "error": str(exc),
+                "fallback": "try another keyframe or get_point3d_from_kf",
+            }
+        )
+
+
+MINIMAL_DISABLED_TOOLS = (
+    "follow_path",
+    "get_frontiers",
+    "plan_to_frontier",
+    "plan_to_pose",
+)
+
+
+def _apply_tool_filters(target_mcp: FastMCP | None = None) -> list[str]:
+    target = target_mcp or mcp
+    names: list[str] = []
+    if os.environ.get("NAV_ROBOT_MINIMAL_TOOLS", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        names.extend(MINIMAL_DISABLED_TOOLS)
+    for raw in os.environ.get("NAV_ROBOT_DISABLE_TOOLS", "").split(","):
+        name = raw.strip()
+        if name:
+            names.append(name)
+    removed: list[str] = []
+    for name in dict.fromkeys(names):
+        try:
+            target.remove_tool(name)
+        except Exception:  # noqa: BLE001
+            logger.debug("tool filter: skipping %s", name, exc_info=True)
+        else:
+            removed.append(name)
+    return removed
 
 
 def _parse_ro_binds(values: list[str] | None) -> tuple[tuple[str, str], ...]:
@@ -1431,6 +1664,9 @@ def main(argv: list[str] | None = None) -> None:
         if debug_url:
             logger.info("Map debug UI at %s", debug_url)
             print(f"[mcp_vlnce] map-debug {debug_url}", flush=True)
+    removed = _apply_tool_filters()
+    if removed:
+        print(f"[mcp_vlnce] disabled tools: {', '.join(removed)}", flush=True)
     try:
         if args.transport in {"sse", "streamable-http"}:
             mcp.settings.host = args.host

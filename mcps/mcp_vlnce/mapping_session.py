@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import math
 import os
 import threading
 from pathlib import Path
 from typing import Any
 
-from mcp_vlnce.client import VlnceClient, decode_rgb_jpeg
+from mcp_vlnce.client import VlnceClient, decode_depth_float32, decode_rgb_jpeg
 from mcp_vlnce.explore_job import ExploreJobRunner
 from mcp_vlnce.pose import StartFrame
 from tools.map.explore_mapper import ExploreMapper
@@ -30,6 +32,92 @@ def yaw_delta_deg(target_yaw_deg: float, current_yaw_deg: float) -> float:
 def wrap_yaw_deg(yaw_deg: float) -> float:
     """Wrap a heading into (-180, 180]."""
     return (float(yaw_deg) + 180.0) % 360.0 - 180.0
+
+
+_PANO_DEFAULT_YAW_OFFSET_DEG = {0: 0.0, 1: -90.0, 2: 180.0, 3: 90.0}
+
+
+def _select_panoramic_view(
+    payload: dict[str, Any], view_index: int
+) -> dict[str, Any] | None:
+    """Decode panoramic view ``view_index`` (0=front, 1=right, 2=back, 3=left).
+
+    Returns ``None`` when the payload has no ``views`` and ``view_index == 0``
+    (caller uses the default front RGB/depth). Raises ``ValueError`` when the
+    requested view is unavailable.
+    """
+    idx = int(view_index)
+    views = payload.get("views")
+    if not views:
+        if idx == 0:
+            return None
+        raise ValueError(
+            f"panoramic views are not available in observation (view_index={idx})"
+        )
+    entries = [v for v in views if isinstance(v, dict)]
+    match = next((v for v in entries if int(v.get("view_index", -1)) == idx), None)
+    if match is None:
+        valid = sorted(int(v.get("view_index", -1)) for v in entries)
+        raise ValueError(
+            f"view_index={idx} not found in panoramic views; valid indices: {valid}"
+        )
+    width = int(match.get("width") or payload.get("width") or 0)
+    height = int(match.get("height") or payload.get("height") or 0)
+    if width <= 0 or height <= 0:
+        raise ValueError(
+            f"panoramic view {idx} missing width/height in observation"
+        )
+    rgb_raw = match.get("rgb_base64")
+    if not rgb_raw:
+        raise ValueError(f"panoramic view {idx} missing rgb_base64")
+    rgb_jpeg = base64.b64decode(rgb_raw)
+    depth = decode_depth_float32({**match, "width": width, "height": height})
+    yaw_offset = float(
+        match.get("yaw_offset_deg", _PANO_DEFAULT_YAW_OFFSET_DEG.get(idx, 0.0))
+    )
+    return {
+        "view_index": idx,
+        "name": match.get("name"),
+        "yaw_offset_deg": yaw_offset,
+        "rgb_jpeg": rgb_jpeg,
+        "depth": depth,
+        "width": width,
+        "height": height,
+    }
+
+
+def _truncate_waypoints_by_distance(
+    start_x: float,
+    start_z: float,
+    waypoints: list[dict[str, Any]],
+    max_distance_m: float,
+) -> list[dict[str, Any]]:
+    """Keep the prefix of a polyline within max_distance_m of the start."""
+    limit = float(max_distance_m)
+    if limit <= 0 or not waypoints:
+        return waypoints
+    out: list[dict[str, Any]] = []
+    prev_x, prev_z = float(start_x), float(start_z)
+    traveled = 0.0
+    for wp in waypoints:
+        wx, wz = float(wp["x"]), float(wp["z"])
+        seg = math.hypot(wx - prev_x, wz - prev_z)
+        if traveled + seg <= limit:
+            out.append(wp)
+            traveled += seg
+            prev_x, prev_z = wx, wz
+            continue
+        remaining = limit - traveled
+        if seg > 0.0:
+            t = max(0.0, min(1.0, remaining / seg))
+            point = dict(wp)
+            point["x"] = prev_x + (wx - prev_x) * t
+            point["z"] = prev_z + (wz - prev_z) * t
+            out.append(point)
+        break
+    if not out:
+        out.append(dict(waypoints[0]))
+    return out
 
 
 def instruction_turn_delta_deg(
@@ -271,6 +359,93 @@ def frontier_near_skipped(
     return False
 
 
+def _build_ground_diagnosis(
+    u_in: float,
+    v_in: float,
+    u_px: float,
+    v_px: float,
+    depth_m: float | None,
+    ground: dict[str, Any],
+) -> dict[str, Any]:
+    """Explain what a failed navigate_to_image_point ground check hit."""
+    point_y = (
+        round(float(ground.get("point_y")), 3)
+        if ground.get("point_y") is not None
+        else None
+    )
+    rel_y = (
+        round(float(ground.get("rel_y")), 3)
+        if ground.get("rel_y") is not None
+        else None
+    )
+    y_for_checks = rel_y if rel_y is not None else point_y
+    occ_label = ground.get("occ_label")
+    depth_val = round(float(depth_m), 3) if depth_m is not None else None
+    norm_uv = [round(float(u_in), 1), round(float(v_in), 1)]
+    pixel_uv = [round(float(u_px), 1), round(float(v_px), 1)]
+    v_ratio = float(v_in) / 1000.0
+
+    issues: list[str] = []
+    if y_for_checks is not None and y_for_checks > 0.35:
+        issues.append("hit_vertical_surface")
+    if y_for_checks is not None and y_for_checks < -1.50:
+        issues.append("below_floor")
+    if occ_label == "occupied":
+        issues.append("hit_occupied_cell")
+    if v_ratio < 0.28:
+        issues.append("too_high_in_image")
+
+    looks_like_default_guess = (
+        round(float(u_in)) % 50 == 0 and round(float(v_in)) % 50 == 0
+    )
+
+    hit_parts: list[str] = []
+    if "hit_vertical_surface" in issues:
+        hit_parts.append("a vertical surface (wall/furniture) instead of floor")
+    if "below_floor" in issues:
+        hit_parts.append("a surface below the floor plane")
+    if "hit_occupied_cell" in issues:
+        hit_parts.append("an occupied map cell (wall/obstacle)")
+    if "too_high_in_image" in issues:
+        hit_parts.append("a pixel too high in the image for floor")
+    hit_txt = " and ".join(hit_parts) if hit_parts else "a non-traversable point"
+
+    hint = (
+        f"The failed click at norm_uv={norm_uv} hit {hit_txt} "
+        f"(point_y={point_y}, rel_y={rel_y}, occ_label={occ_label}, "
+        f"depth_m={depth_val})."
+    )
+    if looks_like_default_guess:
+        hint += (
+            " This looks like a rounded multiple-of-50 default guess near center — "
+            "do not guess rounded multiples of 50; visually inspect the image and "
+            "pick a different open-floor (u,v) clearly away from the failed pixel."
+        )
+    else:
+        hint += (
+            " Visually inspect the image and pick a different open-floor (u,v) "
+            "clearly away from the failed pixel."
+        )
+    if "hit_vertical_surface" in issues or "hit_occupied_cell" in issues:
+        hint += (
+            " If near stairs, railings, newel posts, or a tight doorway threshold, "
+            "prefer short discrete TURN_LEFT/TURN_RIGHT + MOVE_FORWARD (2-3 steps) "
+            "to clear it instead of repeatedly clicking nearby pixels."
+        )
+
+    return {
+        "norm_uv": norm_uv,
+        "pixel_uv": pixel_uv,
+        "depth_m": depth_val,
+        "point_y": point_y,
+        "rel_y": rel_y,
+        "occ_label": occ_label,
+        "issues": issues,
+        "looks_like_default_guess": looks_like_default_guess,
+        "hint": hint,
+    }
+
+
 def _env_vlm_overrides() -> dict[str, str]:
     """Optional process env defaults for mapping VLM (overridden by configure_vlm)."""
     out: dict[str, str] = {}
@@ -300,6 +475,70 @@ def _env_vlm_overrides() -> dict[str, str]:
     return out
 
 
+_FOLLOW_FAILURE_STOPS = frozenset(
+    {"forward_blocked", "no_progress", "turn_stuck", "max_actions", "no_pose"}
+)
+
+_FOLLOW_STOP_FALLBACKS = {
+    "forward_blocked": (
+        "Path blocked ahead — re-ground on a nearer/different open-floor point "
+        "or use short discrete MOVE_FORWARD / TURN_* moves."
+    ),
+    "no_progress": (
+        "Follower made no progress — re-ground on a nearer open-floor waypoint "
+        "or use short discrete MOVE_FORWARD / TURN_* moves."
+    ),
+    "turn_stuck": (
+        "Follower got stuck turning in place — re-ground on open floor straight "
+        "ahead or adjust heading with TURN_*."
+    ),
+    "max_actions": (
+        "Action budget hit before arrival — re-ground on a nearer open-floor point "
+        "or use short discrete MOVE_FORWARD / TURN_* moves."
+    ),
+    "no_pose": (
+        "Lost robot pose while following — re-ground or use short discrete "
+        "MOVE_FORWARD / TURN_* moves."
+    ),
+}
+
+
+def _follow_close_arrival(
+    follow_out: dict[str, Any],
+    stopped: str,
+    close_arrival_m: float = 0.55,
+) -> bool:
+    """True when a follower stop is within close-arrival tolerance of the goal."""
+    if stopped not in {"no_progress", "forward_blocked"}:
+        return False
+    dist = follow_out.get("dist_to_goal_m")
+    if isinstance(dist, bool) or not isinstance(dist, (int, float)):
+        return False
+    return math.isfinite(dist) and dist <= close_arrival_m
+
+
+def _follow_stopped_failure(
+    follow_out: dict[str, Any],
+    stopped: str | None = None,
+    *,
+    close_arrival_m: float = 0.55,
+) -> tuple[str, str] | None:
+    """Return ``(error, fallback)`` when path following did not reach the goal."""
+    if stopped is None:
+        stopped = str(follow_out.get("stopped_reason") or "")
+    if _follow_close_arrival(follow_out, stopped, close_arrival_m):
+        return None
+    if stopped not in _FOLLOW_FAILURE_STOPS and follow_out.get("success"):
+        return None
+    error = stopped or str(follow_out.get("error") or "follow_failed")
+    fallback = _FOLLOW_STOP_FALLBACKS.get(
+        stopped,
+        f"Follow failed ({error}) — re-ground on a nearer open-floor point or "
+        "use short discrete MOVE_FORWARD / TURN_* moves.",
+    )
+    return error, fallback
+
+
 class MappingSession:
     """Process-local mapper / map service / path follower state."""
 
@@ -323,6 +562,8 @@ class MappingSession:
         self._debug_target: Frontier | None = None
         # Episode pose trail in map/start_baselink: (x, z, yaw_deg).
         self._pose_trail: list[tuple[float, float, float]] = []
+        # Suppress pose-trail writes during 360° scan rotation sweeps.
+        self._suppress_pose_trail: bool = False
         self._trail_episode_id: str | None = None
         self._trail_scene_key: str | None = None
         self._trail_steps: int | None = None
@@ -474,6 +715,8 @@ class MappingSession:
 
     def record_pose_trail(self, pose: PoseXZYaw | None) -> None:
         """Append a map-frame pose when the robot moved or turned enough."""
+        if getattr(self, "_suppress_pose_trail", False):
+            return
         if pose is None:
             return
         x, z, yaw = float(pose.x), float(pose.z), float(pose.yaw_deg)
@@ -1142,6 +1385,8 @@ class MappingSession:
         follow: bool = True,
         update_map: bool = True,
         max_actions: int = 500,
+        max_distance_m: float | None = None,
+        view_index: int = 0,
     ) -> dict[str, Any]:
         """Depth-unproject a current RGB pixel → soft A* plan → optional follow.
 
@@ -1203,22 +1448,67 @@ class MappingSession:
         self.mapper._last_pose = obs.pose_start  # noqa: SLF001
         self.mapper._last_obs = obs  # noqa: SLF001
 
-        img_w = int(obs.intrinsics.width or obs.depth.shape[1])
-        img_h = int(obs.intrinsics.height or obs.depth.shape[0])
+        try:
+            view = _select_panoramic_view(payload, int(view_index))
+        except ValueError as exc:
+            return self._record_plan_failure(
+                client,
+                {
+                    "success": False,
+                    "error": str(exc),
+                    "view_index": int(view_index),
+                    "topology": topo,
+                    "fallback": (
+                        "use view_index=0 (front view) or call scan_in_place / "
+                        "get_observation to refresh views"
+                    ),
+                },
+            )
+        if view is not None:
+            rgb_jpeg = view["rgb_jpeg"]
+            depth = view["depth"]
+            img_w = int(view["width"])
+            img_h = int(view["height"])
+            view_pose = PoseXZYaw(
+                x=obs.pose_start.x,
+                y=obs.pose_start.y,
+                z=obs.pose_start.z,
+                yaw_deg=obs.pose_start.yaw_deg + float(view["yaw_offset_deg"]),
+            )
+            view_fields = {
+                "view_index": view["view_index"],
+                "view_name": view["name"],
+                "view_yaw_offset_deg": float(view["yaw_offset_deg"]),
+            }
+            label_prefix = f"pick v{view['view_index']} "
+        else:
+            rgb_jpeg = obs.rgb_jpeg
+            depth = obs.depth
+            img_w = int(obs.intrinsics.width or obs.depth.shape[1])
+            img_h = int(obs.intrinsics.height or obs.depth.shape[0])
+            view_pose = obs.pose_start
+            view_fields = {
+                "view_index": 0,
+                "view_name": None,
+                "view_yaw_offset_deg": 0.0,
+            }
+            label_prefix = "pick "
+
         uv = resolve_image_uv(float(u), float(v), width=img_w, height=img_h)
         if not uv.get("success"):
             self.publish_nav_pick(
-                obs.rgb_jpeg,
+                rgb_jpeg,
                 min(max(float(u) / 1000.0 * max(img_w - 1, 0), 0.0), float(img_w - 1)),
                 min(max(float(v) / 1000.0 * max(img_h - 1, 0), 0.0), float(img_h - 1)),
                 ok=False,
-                label=f"pick norm ({u},{v}) bad coords",
+                label=f"{label_prefix}norm ({u},{v}) bad coords",
                 meta={"stage": "uv", "error": uv.get("error")},
             )
             return self._record_plan_failure(
                 client,
                 {
                     **uv,
+                    **view_fields,
                     "topology": topo,
                     "fallback": (
                         "pass VLM grounding (u,v) in [0,1000] only (not raw pixels); "
@@ -1232,9 +1522,9 @@ class MappingSession:
         v_in = float(uv.get("v_in", v))
 
         unproj = point3d_from_observation(
-            depth=obs.depth,
+            depth=depth,
             intrinsics=obs.intrinsics,
-            pose=obs.pose_start,
+            pose=view_pose,
             u=pu,
             v=pv,
         )
@@ -1244,14 +1534,15 @@ class MappingSession:
         unproj["u_px"] = pu
         unproj["v_px"] = pv
         unproj["image_size"] = {"width": img_w, "height": img_h}
+        unproj.update(view_fields)
         if not unproj.get("success"):
             self.publish_nav_pick(
-                obs.rgb_jpeg,
+                rgb_jpeg,
                 pu,
                 pv,
                 ok=False,
                 label=(
-                    f"pick norm({int(round(u_in))},{int(round(v_in))}) "
+                    f"{label_prefix}norm({int(round(u_in))},{int(round(v_in))}) "
                     f"→ px({int(round(pu))},{int(round(pv))}) unproject fail"
                 ),
                 meta={"stage": "unproject", "error": unproj.get("error"), **uv},
@@ -1260,6 +1551,7 @@ class MappingSession:
                 client,
                 {
                     **unproj,
+                    **view_fields,
                     "topology": topo,
                     "fallback": (
                         "pick another open-floor point in [0,1000] (not wall/furniture) "
@@ -1288,16 +1580,17 @@ class MappingSession:
             occ=self.mapper.occ,
             image_v=pv,
             image_height=img_h,
+            agent_y=float(obs.pose_start.y),
         )
         unproj["ground_check"] = ground
         if not ground.get("success"):
             self.publish_nav_pick(
-                obs.rgb_jpeg,
+                rgb_jpeg,
                 pu,
                 pv,
                 ok=False,
                 label=(
-                    f"pick norm({int(round(u_in))},{int(round(v_in))}) "
+                    f"{label_prefix}norm({int(round(u_in))},{int(round(v_in))}) "
                     f"→ px({int(round(pu))},{int(round(pv))}) not floor"
                 ),
                 meta={
@@ -1308,22 +1601,22 @@ class MappingSession:
                     "v_in": v_in,
                 },
             )
+            diag = _build_ground_diagnosis(
+                u_in, v_in, pu, pv, unproj.get("depth_m"), ground
+            )
             return self._record_plan_failure(
                 client,
                 {
                     "success": False,
                     "error": "pick_not_on_traversable_floor",
                     "message": ground.get("error"),
+                    **view_fields,
                     "unprojection": unproj,
                     "ground_check": ground,
+                    "ground_diagnosis": diag,
                     "topology": topo,
                     "reachable": False,
-                    "fallback": (
-                        "Click OPEN FLOOR only with (u,v) in [0,1000] "
-                        "(lower/mid image, free ground on the subgoal path). "
-                        "Do not click walls, furniture, sky, or people. "
-                        "Retry navigate_to_image_point or use MOVE_FORWARD."
-                    ),
+                    "fallback": diag["hint"],
                 },
             )
 
@@ -1338,6 +1631,7 @@ class MappingSession:
         )
         result: dict[str, Any] = {
             "success": bool(plan.get("success")),
+            **view_fields,
             "unprojection": unproj,
             "plan": plan,
             "topology": topo,
@@ -1346,6 +1640,7 @@ class MappingSession:
         depth_m = unproj.get("depth_m")
         depth_txt = f"{float(depth_m):.2f}m" if depth_m is not None else "?"
         if not plan.get("success"):
+            result["error"] = str(plan.get("error") or "plan_failed")
             result["reachable"] = False
             result["fallback"] = (
                 "GVD plan failed (stairs / unknown / disconnected). "
@@ -1353,12 +1648,12 @@ class MappingSession:
             )
             self._record_plan_failure(client, result)
             self.publish_nav_pick(
-                obs.rgb_jpeg,
+                rgb_jpeg,
                 pu,
                 pv,
                 ok=False,
                 label=(
-                    f"pick norm({int(round(u_in))},{int(round(v_in))}) "
+                    f"{label_prefix}norm({int(round(u_in))},{int(round(v_in))}) "
                     f"→ px({int(round(pu))},{int(round(pv))}) "
                     f"depth={depth_txt} unreachable"
                 ),
@@ -1376,12 +1671,12 @@ class MappingSession:
 
         result["reachable"] = True
         self.publish_nav_pick(
-            obs.rgb_jpeg,
+            rgb_jpeg,
             pu,
             pv,
             ok=True,
             label=(
-                f"pick norm({int(round(u_in))},{int(round(v_in))}) "
+                f"{label_prefix}norm({int(round(u_in))},{int(round(v_in))}) "
                 f"→ px({int(round(pu))},{int(round(pv))}) "
                 f"depth={depth_txt} → "
                 f"({float(goal['x']):.2f},{float(goal['z']):.2f})"
@@ -1411,22 +1706,128 @@ class MappingSession:
                 max_actions,
                 follow_budget,
             )
+        waypoints_to_follow = plan.get("waypoints") or []
+        if max_distance_m is not None and float(max_distance_m) > 0 and plan.get("waypoints"):
+            waypoints_to_follow = _truncate_waypoints_by_distance(
+                float(obs.pose_start.x),
+                float(obs.pose_start.z),
+                plan.get("waypoints") or [],
+                float(max_distance_m),
+            )
+            result["max_distance_m"] = float(max_distance_m)
+            result["truncated_waypoints"] = len(waypoints_to_follow)
         follow_out = self.follow_path(
             client,
-            plan.get("waypoints") or [],
+            waypoints_to_follow,
             goal_yaw_deg=None,
             update_map=update_map,
             max_actions=follow_budget,
             record_outcome=False,
         )
         result["follow"] = follow_out
-        result["success"] = bool(follow_out.get("success"))
         stopped = str(follow_out.get("stopped_reason") or "")
-        if stopped in {"forward_blocked", "no_progress", "turn_stuck"}:
+        failure = _follow_stopped_failure(follow_out, stopped)
+        if failure is not None:
             result["success"] = False
             result["reachable"] = False
+            result["error"], result["fallback"] = failure
             self._record_plan_failure(client, result)
+        elif _follow_close_arrival(follow_out, stopped):
+            result["success"] = True
+            result["arrived_close"] = True
+            result["reachable"] = True
+            self._record_plan_success()
+            result["consecutive_plan_failures"] = 0
+            result["local_mode"] = False
         else:
+            result["success"] = bool(follow_out.get("success"))
+            self._record_plan_success()
+            result["consecutive_plan_failures"] = 0
+            result["local_mode"] = False
+        return result
+
+    def navigate_to_keyframe_point(
+        self,
+        client: VlnceClient,
+        kf_id: int,
+        u: float,
+        v: float,
+        *,
+        follow: bool = True,
+        update_map: bool = False,
+        max_actions: int = 500,
+    ) -> dict[str, Any]:
+        """Unproject a norm1000 point on a saved keyframe → plan → optional follow."""
+        self._require_agent_idle()
+        blocked = self.local_mode_block(client, tool="navigate_to_keyframe_point")
+        if blocked is not None:
+            return blocked
+        unproj = self.get_point3d_from_kf(int(kf_id), float(u), float(v))
+        if not unproj.get("success"):
+            return self._record_plan_failure(
+                client,
+                {
+                    "success": False,
+                    "error": str(unproj.get("error") or "keyframe_unproject_failed"),
+                    "kf_id": int(kf_id),
+                    "unprojection": unproj,
+                    "reachable": False,
+                    "fallback": "try another matching keyframe or adjust (u,v) in [0,1000]",
+                },
+            )
+        goal = unproj["nav_goal"]
+        plan = self.plan_to_pose(
+            float(goal["x"]),
+            float(goal["z"]),
+            client=client,
+            record_outcome=False,
+        )
+        result: dict[str, Any] = {
+            "success": bool(plan.get("success")),
+            "kf_id": int(kf_id),
+            "unprojection": unproj,
+            "plan": plan,
+            "scene_id": self.scene_id,
+        }
+        if not plan.get("success"):
+            result["error"] = str(plan.get("error") or "plan_failed")
+            result["reachable"] = False
+            result["fallback"] = (
+                "keyframe plan failed (stairs / unknown / disconnected). "
+                "Try another matching keyframe or use execute_action / execute_actions."
+            )
+            self._record_plan_failure(client, result)
+            return result
+        result["reachable"] = True
+        if not follow:
+            self._record_plan_success()
+            return result
+        follow_budget = max(int(max_actions), 120)
+        follow_out = self.follow_path(
+            client,
+            plan.get("waypoints") or [],
+            goal_yaw_deg=goal.get("yaw_deg"),
+            update_map=bool(update_map),
+            max_actions=follow_budget,
+            record_outcome=False,
+        )
+        result["follow"] = follow_out
+        stopped = str(follow_out.get("stopped_reason") or "")
+        failure = _follow_stopped_failure(follow_out, stopped)
+        if failure is not None:
+            result["success"] = False
+            result["reachable"] = False
+            result["error"], result["fallback"] = failure
+            self._record_plan_failure(client, result)
+        elif _follow_close_arrival(follow_out, stopped):
+            result["success"] = True
+            result["arrived_close"] = True
+            result["reachable"] = True
+            self._record_plan_success()
+            result["consecutive_plan_failures"] = 0
+            result["local_mode"] = False
+        else:
+            result["success"] = bool(follow_out.get("success"))
             self._record_plan_success()
             result["consecutive_plan_failures"] = 0
             result["local_mode"] = False
@@ -2091,9 +2492,13 @@ class MappingSession:
         client: VlnceClient,
         *,
         views: int = 4,
-        restore_yaw: bool = True,
+        restore_yaw: bool = False,
     ) -> dict[str, Any]:
-        """Rotate in place, fuse the online map, and return RGB views for inspection."""
+        """Rotate in place, fuse the online map, and return RGB views for inspection.
+
+        Default ``restore_yaw=False`` saves turning steps; call ``face_yaw`` to
+        face a chosen view's yaw.
+        """
         with self._lock:
             self._require_agent_idle()
             if self.mapper is None:
@@ -2109,9 +2514,13 @@ class MappingSession:
             view_meta: list[dict[str, Any]] = []
             actions = 0
             episode_done = False
+            prev_suppress = getattr(self, "_suppress_pose_trail", False)
             try:
                 start_pose = self.current_pose(client)
                 start_yaw = float(start_pose.yaw_deg)
+                if not prev_suppress:
+                    self.record_pose_trail(start_pose)
+                self._suppress_pose_trail = True
                 for i in range(n_views):
                     if i > 0:
                         for _ in range(turns_between):
@@ -2199,6 +2608,7 @@ class MappingSession:
                     "_images": images,
                 }
             finally:
+                self._suppress_pose_trail = prev_suppress
                 self.following = False
 
     def _skip_frontier_xy(self, x: float, z: float) -> None:

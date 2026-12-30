@@ -288,7 +288,7 @@ def test_gvd_preset_disables_lookahead_vln_enables() -> None:
     from tools.path_follow import PathFollowConfig
 
     assert PathFollowConfig.for_gvd().lookahead_m == 0.0
-    assert PathFollowConfig.for_vln().lookahead_m == 1.25
+    assert PathFollowConfig.for_vln().lookahead_m == 0.80
     follower = PathFollower(config=PathFollowConfig.for_gvd())
     pose = PoseXZYaw(x=0.0, y=0.0, z=0.0, yaw_deg=0.0)
     follower.set_path([(1.0, 0.0), (1.0, -2.0)])

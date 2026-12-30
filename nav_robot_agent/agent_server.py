@@ -92,6 +92,7 @@ class GoRequest(BaseModel):
 
 class OpenNavStartRequest(BaseModel):
     timeout_s: float = Field(default=600.0, ge=30.0, le=3600.0)
+    limit: int | None = Field(default=None, ge=1, le=1000)
 
 
 class ObjectNavStartRequest(BaseModel):
@@ -118,6 +119,9 @@ class AgentLabConfig:
     episodes_json: str | None = None
     scenes_dir: str | None = None
     objectnav_episodes_json: str | None = None
+    enable_thinking: bool | None = None
+    hoist_tool_images: bool = True
+    max_history_images: int | None = None
 
 
 @dataclass
@@ -176,6 +180,10 @@ class AgentLabService:
 
     def _ensure_opennav(self) -> OpenNavBatchRunner:
         if self.opennav is None:
+            env_ep = os.environ.get("NAV_ROBOT_OPENNAV_EPISODES_FILE", "").strip()
+            extra_kwargs: dict[str, Any] = {}
+            if env_ep:
+                extra_kwargs["episodes_file"] = Path(env_ep)
             self.opennav = OpenNavBatchRunner(
                 model=self.config.model,
                 provider_url=self.config.provider_url,
@@ -186,6 +194,7 @@ class AgentLabService:
                 map_root=self.config.map_root,
                 output_dir=Path(self.config.output_dir),
                 episodes_json=self.config.episodes_json,
+                **extra_kwargs,
                 scenes_dir=self.config.scenes_dir,
                 timeout_s=600.0,
                 reasoning_effort=self.config.reasoning_effort,
@@ -236,13 +245,15 @@ class AgentLabService:
             st["catalog_n"] = st.get("total") or 0
         return st
 
-    def opennav_start(self, timeout_s: float = 600.0) -> dict[str, Any]:
+    def opennav_start(
+        self, timeout_s: float = 600.0, limit: int | None = None
+    ) -> dict[str, Any]:
         if self.busy:
             raise RuntimeError("agent chat is busy; wait or stop it first")
         if self.objectnav is not None and self.objectnav.status().get("running"):
             raise RuntimeError("objnav-100找物正在运行，请先停止")
         runner = self._ensure_opennav()
-        return runner.start(timeout_s=timeout_s)
+        return runner.start(timeout_s=timeout_s, limit=limit)
 
     def opennav_next(self) -> dict[str, Any]:
         return self._ensure_opennav().next_episode()
@@ -709,7 +720,8 @@ def create_app(service: AgentLabService) -> FastAPI:
     def opennav_start(body: OpenNavStartRequest | None = None) -> dict[str, Any]:
         try:
             timeout_s = 600.0 if body is None else float(body.timeout_s)
-            return service.opennav_start(timeout_s=timeout_s)
+            limit = None if body is None else body.limit
+            return service.opennav_start(timeout_s=timeout_s, limit=limit)
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
@@ -868,6 +880,9 @@ def run_agent_server(config: AgentLabConfig) -> None:
         config.provider_url,
         api_key=config.api_key,
         tool_call_format=config.tool_call_format,
+        enable_thinking=config.enable_thinking,
+        hoist_tool_images=config.hoist_tool_images,
+        max_history_images=config.max_history_images,
     )
     gateway.start()
     service = AgentLabService(config=config, gateway=gateway)

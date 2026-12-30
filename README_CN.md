@@ -4,6 +4,16 @@
 
 基于 **Codex Agent + MCP + 视觉语言模型** 的室内导航实验工程。Agent 按用户意图选择 Skill，通过 MCP 调用观测、动作、建图与规划能力，在 Matterport3D / VLN-CE 仿真中完成语言导航、自主建图，以及有图 / 无图找物。
 
+> [!NOTE]
+> **全向相机分支（`omni-1214`）**  
+> 本分支为**全向相机（4×90° 全景视角）**分支，每次观测提供同一位姿下的前 / 右 / 后 / 左四个 90° 视角（`view_index=0..3`），并配合轻量级有序 Checklist 提示策略。
+>
+> 在 **OpenNav-100**（`data/opennav_r2r_ce_100.json`，100 局）上使用 **`deepseek-v4.1-flash-1214`** 达到的指标：
+>
+> | 模型 | 局数 | SR | OSR | SPL | NE |
+> | --- | :---: | :---: | :---: | :---: | :---: |
+> | `deepseek-v4.1-flash-1214` | 100 | **77.0%** (77/100) | **83.0%** (83/100) | **58.21%** | **2.20 m** |
+
 ## 方案一览
 
 决策、能力封装、仿真传感分层：
@@ -144,6 +154,30 @@ nav-robot-agent agent-server \
 ```bash
 ./scripts/stop_nav_stack.sh
 ```
+
+### 纯 MCP 模式与 Coding 模式
+
+默认运行在**纯 MCP 模式**（`NAV_ROBOT_AGENT_MODE=mcp`）：Codex 保持 `lightweight=True`，不注册任何代码执行工具，零额外 token 开销。
+
+需要让 Agent 做多轮写代码/数据分析时，切换到 **Coding 模式**（`NAV_ROBOT_AGENT_MODE=coding`）。此时 Codex 仍不打开宿主机 `shell_tool`，而是由 `mcp_vlnce` 注册三个基于常驻 `bubblewrap`（`bwrap`）Python kernel 的受控工具：`run_python`、`reset_python`、`list_workspace_files`：
+
+```bash
+export NAV_ROBOT_AGENT_MODE=coding
+# 可选配置：
+# export NAV_ROBOT_CODING_WORKSPACE_ROOT="$PWD/.nav_stack/coding_workspaces"
+# export NAV_ROBOT_CODING_TIMEOUT_S=30
+# export NAV_ROBOT_CODING_MEMORY_MB=1024
+# export NAV_ROBOT_CODING_IDLE_TTL_S=600
+
+./scripts/start_nav_stack.sh
+source .nav_stack/env.sh
+nav-robot-agent agent-server \
+  --model "$NAV_ROBOT_MODEL" \
+  --provider-url "$NAV_ROBOT_PROVIDER_URL" \
+  --agent-mode "$NAV_ROBOT_AGENT_MODE"
+```
+
+同一个 `session_id` 内的内存变量与 `/workspace` 文件可跨轮次保留；沙箱使用 `--unshare-all` 与 `--clearenv`，**完全断网且隔离端口**（在沙箱里起 `localhost:8080` 宿主机浏览器无法访问），生成的文件可在宿主机 `.nav_stack/coding_workspaces/<session_id>/` 下直接查看。
 
 ### Google Colab
 

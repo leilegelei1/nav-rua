@@ -71,6 +71,9 @@ class EnvSession(object):
         gpu_device_id = int(body.get("gpu_device_id", 0))
         dump_enabled = bool(body.get("dump", self.dump_enabled_default))
         dump_dir = body.get("dump_dir") or None
+        panoramic = body.get("panoramic")
+        if panoramic is not None:
+            panoramic = bool(panoramic)
 
         episode = load_episode(
             episode_id,
@@ -84,6 +87,7 @@ class EnvSession(object):
             height=height,
             gpu_device_id=gpu_device_id,
             navmesh_cache_dir=self.navmesh_cache_dir,
+            panoramic=panoramic,
         )
         obs = self.env.get_observation()
 
@@ -359,7 +363,43 @@ def _agent_safe_obs(obs, include_rgb=True, include_depth=False):
         if "width" not in payload:
             payload["width"] = width
             payload["height"] = height
+    if obs.get("views"):
+        payload["views"] = [
+            _encode_view(
+                view,
+                include_rgb=include_rgb,
+                include_depth=include_depth,
+            )
+            for view in obs["views"]
+        ]
     return payload
+
+
+def _encode_view(view, include_rgb=True, include_depth=False):
+    # type: (Dict[str, Any], bool, bool) -> Dict[str, Any]
+    encoded = {
+        "view_index": int(view.get("view_index", 0)),
+        "name": view.get("name"),
+        "yaw_offset_deg": float(view.get("yaw_offset_deg", 0.0)),
+    }
+    width = None
+    height = None
+    if include_rgb:
+        rgb_b64, fmt, width, height = _encode_rgb(view["rgb"])
+        encoded["rgb_base64"] = rgb_b64
+        encoded["rgb_format"] = fmt
+        encoded["width"] = width
+        encoded["height"] = height
+    if include_depth:
+        depth_b64, fmt, depth_width, depth_height = _encode_depth(view["depth"])
+        encoded["depth_base64"] = depth_b64
+        encoded["depth_format"] = fmt
+        encoded["depth_dtype"] = "float32"
+        encoded["depth_unit"] = "meter"
+        if width is None:
+            encoded["width"] = depth_width
+            encoded["height"] = depth_height
+    return encoded
 
 
 def _json_response(handler, status, payload):

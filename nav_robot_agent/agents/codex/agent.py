@@ -32,6 +32,12 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are a robot navigation agent. Act with the connected MCP tools."
 )
 
+CONTINUATION_NUDGE = (
+    "You have not called execute_action('STOP') yet and the episode is still active. "
+    "Continue executing the current subgoal using MCP tool calls "
+    "(grounding/navigation/observation). Only end after calling STOP."
+)
+
 
 @dataclass(frozen=True)
 class SkillSpec:
@@ -105,6 +111,7 @@ class CodexAgent:
         model_context_window: int | None = None,
         config_overrides: tuple[str, ...] = (),
         compact_prompt: str | None = None,
+        max_continuations: int = 0,
     ) -> None:
         self._model = model
         self._api_key = api_key
@@ -123,6 +130,7 @@ class CodexAgent:
         self._model_context_window = model_context_window
         self._extra_config_overrides = tuple(config_overrides)
         self._compact_prompt = compact_prompt
+        self._max_continuations = max(0, int(max_continuations))
         self._worker: threading.Thread | None = None
         self._state: dict[str, Any] = {}
         self._cancel_reason: str | None = None
@@ -176,6 +184,7 @@ class CodexAgent:
         model_endpoint: str | None = None,
         max_turns: int = 0,
         timeout_s: float = 0.0,
+        max_continuations: int | None = None,
     ) -> AgentResult:
         try:
             import openai_codex
@@ -242,6 +251,11 @@ class CodexAgent:
             raise ValueError("timeout_s must be non-negative")
         self._cancel_reason = None
         self._max_turns = max_turns
+        eff_max_continuations = (
+            self._max_continuations
+            if max_continuations is None
+            else max(0, int(max_continuations))
+        )
         state = self._state = {}
         stopped = threading.Event()
 
@@ -256,6 +270,8 @@ class CodexAgent:
                     state,
                     event_bus,
                     session_dir=session_dir,
+                    max_continuations=eff_max_continuations,
+                    timeout_s=timeout_s,
                 )
             finally:
                 stopped.set()
@@ -328,6 +344,8 @@ class CodexAgent:
         state: dict[str, Any],
         event_bus: EventBus | None,
         session_dir: Path | None = None,
+        max_continuations: int = 0,
+        timeout_s: float = 0.0,
     ) -> None:
         try:
             state.update(
@@ -337,66 +355,118 @@ class CodexAgent:
                 steps=0,
                 pending_reasoning=False,
                 artifact_index=0,
+                stop_called=False,
+                completed=False,
             )
             texts = state["texts"]
             artifacts_dir = None
             if session_dir is not None:
                 artifacts_dir = Path(session_dir) / "artifacts"
                 artifacts_dir.mkdir(parents=True, exist_ok=True)
+            deadline = time.time() + timeout_s if timeout_s > 0 else None
             with openai_codex.Codex(config=config) as codex:
                 state["codex"] = codex
                 thread = codex.thread_start(**turn_options)
                 state["thread"] = thread
                 state["thread_id"] = str(thread.id)
-                turn = thread.turn(turn_input, **turn_options)
-                state["turn"] = turn
-                for event in turn.stream():
-                    method = _get(event, "method", "")
-                    payload = _get(event, "payload")
-                    if method == "turn/completed":
-                        state["completed"] = True
-                        return
-                    if method != "item/completed":
-                        continue
-                    item = _unwrap(_get(payload, "item"))
-                    item_type = str(_get(item, "type", ""))
+                turn_input_current = turn_input
+                continuations_used = 0
+                while True:
+                    state["completed"] = False
+                    turn = thread.turn(turn_input_current, **turn_options)
+                    state["turn"] = turn
+                    for event in turn.stream():
+                        method = _get(event, "method", "")
+                        payload = _get(event, "payload")
+                        if method == "turn/completed":
+                            state["completed"] = True
+                            break
+                        if method != "item/completed":
+                            continue
+                        item = _unwrap(_get(payload, "item"))
+                        item_type = str(_get(item, "type", ""))
 
-                    if item_type == "reasoning":
-                        state["pending_reasoning"] = True
-                        if event_bus and (text := _reasoning_summary(item)):
-                            event_bus.emit(ReasoningSummary(text=text))
-                        continue
+                        if item_type == "reasoning":
+                            state["pending_reasoning"] = True
+                            if event_bus and (text := _reasoning_summary(item)):
+                                event_bus.emit(ReasoningSummary(text=text))
+                            continue
 
-                    if item_type == "agentMessage":
-                        if max_turns > 0 and state["turns"] >= max_turns:
-                            state["stop_reason"] = "max_turns"
-                            turn.interrupt()
-                            return
-                        text = str(_get(item, "text", "")).strip()
-                        if text:
+                        if item_type == "agentMessage":
+                            if max_turns > 0 and state["turns"] >= max_turns:
+                                state["stop_reason"] = "max_turns"
+                                turn.interrupt()
+                                return
+                            text = str(_get(item, "text", "")).strip()
+                            if text:
+                                state["pending_reasoning"] = False
+                                texts.append(text)
+                                state["turns"] += 1
+                                state["steps"] += 1
+                                if event_bus:
+                                    event_bus.emit(
+                                        AssistantText(
+                                            text=text,
+                                            agent_step=state["steps"],
+                                            turn=state["turns"],
+                                        )
+                                    )
+                            continue
+
+                        if item_type == "imageView":
                             state["pending_reasoning"] = False
-                            texts.append(text)
-                            state["turns"] += 1
+                            state["tool_calls"] += 1
                             state["steps"] += 1
+                            call_id = str(_get(item, "id", "") or f"call_{state['tool_calls']}")
+                            path = str(_get(item, "path", "") or "")
+                            arguments = {"path": path} if path else {}
+                            result_payload = _persist_path_image(
+                                path,
+                                artifacts_dir=artifacts_dir,
+                                state=state,
+                            )
                             if event_bus:
                                 event_bus.emit(
-                                    AssistantText(
-                                        text=text,
-                                        agent_step=state["steps"],
+                                    ToolCall(
+                                        call_id=call_id,
+                                        tool_name="view_image",
+                                        arguments=arguments,
+                                        source_step=state["steps"],
                                         turn=state["turns"],
                                     )
                                 )
-                        continue
+                                event_bus.emit(
+                                    ToolResult(
+                                        call_id=call_id,
+                                        tool_name="view_image",
+                                        arguments=arguments,
+                                        success=True,
+                                        output=result_payload,
+                                        tool_execution_seq=state["steps"],
+                                        turn=state["turns"],
+                                    )
+                                )
+                            continue
 
-                    if item_type == "imageView":
+                        if item_type not in {
+                            "mcpToolCall",
+                            "dynamicToolCall",
+                            "commandExecution",
+                            "fileChange",
+                        }:
+                            continue
+
                         state["pending_reasoning"] = False
                         state["tool_calls"] += 1
                         state["steps"] += 1
+                        name = str(_get(item, "tool", "") or _get(item, "name", "") or item_type)
+                        arguments = _arguments(item)
                         call_id = str(_get(item, "id", "") or f"call_{state['tool_calls']}")
-                        path = str(_get(item, "path", "") or "")
-                        arguments = {"path": path} if path else {}
-                        result_payload = _persist_path_image(
-                            path,
+                        success = _tool_success(item)
+                        if _is_stop_call(name, arguments):
+                            state["stop_called"] = True
+                        result_payload = _tool_result_payload(
+                            item,
                             artifacts_dir=artifacts_dir,
                             state=state,
                         )
@@ -404,7 +474,7 @@ class CodexAgent:
                             event_bus.emit(
                                 ToolCall(
                                     call_id=call_id,
-                                    tool_name="view_image",
+                                    tool_name=name,
                                     arguments=arguments,
                                     source_step=state["steps"],
                                     turn=state["turns"],
@@ -413,57 +483,37 @@ class CodexAgent:
                             event_bus.emit(
                                 ToolResult(
                                     call_id=call_id,
-                                    tool_name="view_image",
+                                    tool_name=name,
                                     arguments=arguments,
-                                    success=True,
+                                    success=success,
                                     output=result_payload,
                                     tool_execution_seq=state["steps"],
                                     turn=state["turns"],
                                 )
                             )
-                        continue
-
-                    if item_type not in {
-                        "mcpToolCall",
-                        "dynamicToolCall",
-                        "commandExecution",
-                        "fileChange",
-                    }:
-                        continue
-
-                    state["pending_reasoning"] = False
-                    state["tool_calls"] += 1
-                    state["steps"] += 1
-                    name = str(_get(item, "tool", "") or _get(item, "name", "") or item_type)
-                    arguments = _arguments(item)
-                    call_id = str(_get(item, "id", "") or f"call_{state['tool_calls']}")
-                    success = _tool_success(item)
-                    result_payload = _tool_result_payload(
-                        item,
-                        artifacts_dir=artifacts_dir,
-                        state=state,
+                    if not state.get("completed"):
+                        return
+                    if (
+                        state.get("stop_reason") is not None
+                        or state.get("error")
+                        or state.get("stop_called")
+                    ):
+                        return
+                    if continuations_used >= max_continuations:
+                        return
+                    if max_turns > 0 and state["turns"] >= max_turns:
+                        return
+                    if deadline is not None and time.time() >= deadline:
+                        return
+                    continuations_used += 1
+                    state["continuations_used"] = continuations_used
+                    logger.info(
+                        "continuing session %s after clean turn without STOP (%d/%d)",
+                        state.get("thread_id"),
+                        continuations_used,
+                        max_continuations,
                     )
-                    if event_bus:
-                        event_bus.emit(
-                            ToolCall(
-                                call_id=call_id,
-                                tool_name=name,
-                                arguments=arguments,
-                                source_step=state["steps"],
-                                turn=state["turns"],
-                            )
-                        )
-                        event_bus.emit(
-                            ToolResult(
-                                call_id=call_id,
-                                tool_name=name,
-                                arguments=arguments,
-                                success=success,
-                                output=result_payload,
-                                tool_execution_seq=state["steps"],
-                                turn=state["turns"],
-                            )
-                        )
+                    turn_input_current = CONTINUATION_NUDGE
         except Exception as exc:
             if state.get("stop_reason") in {"max_turns", "wall_time_limit", "interrupted", "cancelled"}:
                 return
@@ -628,6 +678,27 @@ def _arguments(item: Any) -> dict[str, Any]:
         except ValueError:
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def _is_stop_call(tool_name: str, arguments: Any) -> bool:
+    """True when a tool call is execute_action(s) requesting the STOP action."""
+    name = str(tool_name or "")
+    if not (name.endswith("execute_action") or name.endswith("execute_actions")):
+        return False
+    if not isinstance(arguments, dict):
+        return False
+    action = arguments.get("action")
+    if isinstance(action, str) and action.strip().upper() == "STOP":
+        return True
+    actions = arguments.get("actions")
+    if isinstance(actions, str) and actions.strip().upper() == "STOP":
+        return True
+    if isinstance(actions, (list, tuple)):
+        return any(
+            isinstance(item, str) and item.strip().upper() == "STOP"
+            for item in actions
+        )
+    return False
 
 
 def _reasoning_summary(item: Any) -> str:

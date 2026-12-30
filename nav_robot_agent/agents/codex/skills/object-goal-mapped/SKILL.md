@@ -45,9 +45,16 @@ A POI or visible object of a different category is not a match.
 3. `get_kf_content([matched_ids])` to read the spatial description and confirm.
 4. For the best match: `get_kf_rgb(kf_id)` and visually ground the object center
    with VLM **[0,1000]** coords `(u, v)` (not raw pixels).
-5. `get_point3d_from_kf(kf_id, u, v)` → use `nav_goal` `{x,z,yaw_deg}`.
-6. `plan_to_pose(goal_x, goal_z)` → `follow_path(waypoints, goal_yaw_deg=nav_goal.yaw_deg, update_map=false)`.
-7. `get_observation` to verify the object; report success or residual uncertainty.
+5. Navigate: call `navigate_to_keyframe_point(kf_id, u, v)` directly — it
+   defaults to `update_map=false` and aligns the heading to the object.
+   `get_point3d_from_kf(kf_id, u, v)` remains available only if you need to
+   inspect 3D coordinates without moving.
+6. If the move fails or is blocked, try another matched keyframe, re-ground
+   `(u, v)`, or approach step by step with
+   `navigate_to_image_point(u, v, view_index=i)`.
+7. `get_observation` (all panoramic views when available) to verify the object;
+   if still far, approach closer via `navigate_to_image_point(u, v, view_index=i)`
+   before calling `STOP`. Report success or residual uncertainty.
 
 ## Rules
 

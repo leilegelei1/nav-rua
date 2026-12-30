@@ -1,5 +1,6 @@
 
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -25,6 +26,25 @@ else:
 
 ACTIONS = ("STOP", "MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT")
 
+# (view_index, name, yaw_offset_deg, rgb_sensor_uuid, depth_sensor_uuid)
+# Habitat: +Y up, forward=-Z, right=+X. Rotation about +Y by yaw maps
+# forward to Ry(yaw)*[0,0,-1] = [-sin(yaw), 0, -cos(yaw)].
+PANORAMIC_VIEWS = (
+    (0, "front", 0.0, "rgb", "depth"),
+    (1, "right", -90.0, "rgb_right", "depth_right"),
+    (2, "back", 180.0, "rgb_back", "depth_back"),
+    (3, "left", 90.0, "rgb_left", "depth_left"),
+)
+
+
+def panoramic_from_env() -> bool:
+    return os.environ.get("VLNCE_PANORAMIC", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
 
 def yaw_from_quat_xyzw(rotation: List[float]) -> float:
     """Yaw (rad) around +Y for Habitat agent forward (-Z)."""
@@ -49,6 +69,7 @@ def _make_sensor(
     height: int,
     sensor_height: float,
     hfov: float,
+    orientation: Optional[List[float]] = None,
 ) -> "habitat_sim.SensorSpec":
     spec = habitat_sim.SensorSpec()
     spec.uuid = uuid
@@ -57,6 +78,8 @@ def _make_sensor(
     spec.resolution = [height, width]
     spec.position = [0.0, sensor_height, 0.0]
     spec.parameters["hfov"] = str(int(hfov))
+    if orientation is not None:
+        spec.orientation = list(orientation)
     return spec
 
 
@@ -70,6 +93,7 @@ def make_sim_config(
     forward_step: float = 0.25,
     turn_angle: float = 15.0,
     gpu_device_id: int = 0,
+    panoramic: bool = False,
 ) -> "habitat_sim.Configuration":
     _require_habitat_sim()
 
@@ -94,8 +118,37 @@ def make_sim_config(
         hfov=hfov,
     )
 
+    sensors = [rgb, depth]
+    if panoramic:
+        for _idx, _name, yaw_offset_deg, rgb_uuid, depth_uuid in PANORAMIC_VIEWS:
+            if _idx == 0:
+                continue
+            orientation = [0.0, math.radians(yaw_offset_deg), 0.0]
+            sensors.append(
+                _make_sensor(
+                    rgb_uuid,
+                    habitat_sim.SensorType.COLOR,
+                    width=width,
+                    height=height,
+                    sensor_height=sensor_height,
+                    hfov=hfov,
+                    orientation=orientation,
+                )
+            )
+            sensors.append(
+                _make_sensor(
+                    depth_uuid,
+                    habitat_sim.SensorType.DEPTH,
+                    width=width,
+                    height=height,
+                    sensor_height=sensor_height,
+                    hfov=hfov,
+                    orientation=orientation,
+                )
+            )
+
     agent_cfg = habitat_sim.agent.AgentConfiguration()
-    agent_cfg.sensor_specifications = [rgb, depth]
+    agent_cfg.sensor_specifications = sensors
     agent_cfg.action_space = {
         "MOVE_FORWARD": ActionSpec(
             "move_forward", ActuationSpec(amount=forward_step)
@@ -150,6 +203,7 @@ class VLNCEEnv:
         sensor_height: float = 1.25,
         gpu_device_id: int = 0,
         navmesh_cache_dir: Optional[str] = None,
+        panoramic: Optional[bool] = None,
     ) -> None:
         _require_habitat_sim()
         self.episode = episode
@@ -157,6 +211,9 @@ class VLNCEEnv:
         self.height = int(height)
         self.hfov = float(hfov)
         self.sensor_height = float(sensor_height)
+        self.panoramic = (
+            panoramic_from_env() if panoramic is None else bool(panoramic)
+        )
         self._done = False
         self._steps = 0
         # Cached RGB/depth (+pose/metrics) from the last reset/step render.
@@ -173,6 +230,7 @@ class VLNCEEnv:
                 hfov=hfov,
                 sensor_height=sensor_height,
                 gpu_device_id=gpu_device_id,
+                panoramic=self.panoramic,
             )
         )
         self.navmesh_path = ensure_sim_navmesh(
@@ -411,6 +469,25 @@ class VLNCEEnv:
             "geodesic_to_goal": geo,
             "success": success,
         }
+        if self.panoramic:
+            views = []  # type: List[Dict[str, Any]]
+            for idx, name, yaw_offset_deg, rgb_uuid, depth_uuid in PANORAMIC_VIEWS:
+                if rgb_uuid not in sensor_obs or depth_uuid not in sensor_obs:
+                    continue
+                view_rgb = sensor_obs[rgb_uuid]
+                if view_rgb.ndim == 3 and view_rgb.shape[-1] == 4:
+                    view_rgb = view_rgb[:, :, :3]
+                views.append(
+                    {
+                        "view_index": idx,
+                        "name": name,
+                        "yaw_offset_deg": yaw_offset_deg,
+                        "rgb": view_rgb,
+                        "depth": sensor_obs[depth_uuid],
+                    }
+                )
+            if views:
+                payload["views"] = views
         self._obs_cache = payload
         return payload
 

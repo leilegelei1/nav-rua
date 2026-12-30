@@ -85,9 +85,38 @@ def build_parser() -> argparse.ArgumentParser:
             "Env: NAV_ROBOT_AGENT_MODE"
         ),
     )
+    lab.add_argument(
+        "--enable-thinking",
+        default=os.environ.get("NAV_ROBOT_ENABLE_THINKING", "auto"),
+        choices=["auto", "true", "false"],
+        help=(
+            "Enable model thinking: auto (provider default), true, or false. "
+            "Env: NAV_ROBOT_ENABLE_THINKING"
+        ),
+    )
+    lab.add_argument(
+        "--no-hoist-tool-images",
+        action="store_true",
+        help="Disable hoisting tool-returned images to the user message",
+    )
+    lab.add_argument(
+        "--max-history-images",
+        type=int,
+        default=int(os.environ.get("NAV_ROBOT_MAX_HISTORY_IMAGES") or 0),
+        help=(
+            "Keep only the last N observation images in history; older images "
+            "are replaced with text placeholders. 0 means unlimited (default). "
+            "Env: NAV_ROBOT_MAX_HISTORY_IMAGES"
+        ),
+    )
     add_tool_call_format_arg(lab)
 
     return parser
+
+
+def parse_enable_thinking(value: str) -> bool | None:
+    mapping = {"auto": None, "true": True, "false": False}
+    return mapping[value]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -122,6 +151,11 @@ def main(argv: list[str] | None = None) -> int:
                 episodes_json=args.episodes_json,
                 scenes_dir=args.scenes_dir,
                 objectnav_episodes_json=args.objectnav_episodes_json,
+                enable_thinking=parse_enable_thinking(args.enable_thinking),
+                hoist_tool_images=not args.no_hoist_tool_images,
+                max_history_images=(
+                    args.max_history_images if args.max_history_images > 0 else None
+                ),
             )
         )
         return 0
