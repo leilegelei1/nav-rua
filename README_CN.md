@@ -4,6 +4,16 @@
 
 基于 **Codex Agent + MCP + 视觉语言模型** 的室内导航实验工程。Agent 按用户意图选择 Skill，通过 MCP 调用观测、动作、建图与规划能力，在 Matterport3D / VLN-CE 仿真中完成语言导航、自主建图，以及有图 / 无图找物。
 
+> [!TIP]
+> **最新全向相机分支结果（`omni-1214` 分支）**  
+> 如需使用我们的 **4×90° 全向相机**版本，请切换到 [`omni-1214`](https://github.com/leilegelei1/nav-rua/tree/omni-1214) 分支（`git checkout omni-1214`）。
+>
+> 在 **OpenNav-100**（`data/opennav_r2r_ce_100.json`，100 局）上使用 **`deepseek-v4.1-flash-1214`** 达到的指标：
+>
+> | 模型 | 局数 | SR | OSR | SPL | NE |
+> | --- | :---: | :---: | :---: | :---: | :---: |
+> | `deepseek-v4.1-flash-1214` | 100 | **77.0%** (77/100) | **83.0%** (83/100) | **58.21%** | **2.20 m** |
+
 ## 方案一览
 
 决策、能力封装、仿真传感分层：

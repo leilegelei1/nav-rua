@@ -4,6 +4,16 @@
 
 An indoor navigation research stack built on a **Codex Agent**, **MCP**, and **vision-language models**. The agent selects a skill from user intent, then calls observation, action, mapping, and planning tools through MCP. The Habitat-Sim / VLN-CE simulator supports language-guided navigation, autonomous mapping, and object search with or without a saved scene map.
 
+> [!TIP]
+> **Latest Omnidirectional Camera Results (`omni-1214` branch)**  
+> Looking for our **4×90° omnidirectional camera** version? Switch to the [`omni-1214`](https://github.com/leilegelei1/nav-rua/tree/omni-1214) branch (`git checkout omni-1214`).
+>
+> OpenNav-100 (`data/opennav_r2r_ce_100.json`, 100 episodes) with **`deepseek-v4.1-flash-1214`**:
+>
+> | Model | Episodes | SR | OSR | SPL | NE |
+> | --- | :---: | :---: | :---: | :---: | :---: |
+> | `deepseek-v4.1-flash-1214` | 100 | **77.0%** (77/100) | **83.0%** (83/100) | **58.21%** | **2.20 m** |
+
 ## Approach
 
 Decision making, robot capabilities, and simulation are separated:
